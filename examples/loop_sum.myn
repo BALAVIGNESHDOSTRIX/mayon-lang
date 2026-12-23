@@ -1,0 +1,8 @@
+# Sum 0..10_000_000 in Mayon (.myn)
+
+def main() -> int:
+    let mut total = 0
+    for i in 0..10_000_000:
+        total += i
+    print_int(total)
+    return total

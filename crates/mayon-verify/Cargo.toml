@@ -1,0 +1,12 @@
+[package]
+name = "mayon-verify"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mayon-lexer = { path = "../mayon-lexer" }
+mayon-parser = { path = "../mayon-parser" }
+mayon-typeck = { path = "../mayon-typeck" }
+
+[dev-dependencies]
+mayon-hir = { path = "../mayon-hir" }

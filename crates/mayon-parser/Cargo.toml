@@ -1,0 +1,7 @@
+[package]
+name = "mayon-parser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mayon-lexer = { path = "../mayon-lexer" }

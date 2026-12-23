@@ -1,0 +1,22 @@
+# 03. Loops (for range, while, +=, -=, and bounds-check elimination)
+
+def main() -> int:
+    # 1. `for` range loop
+    let mut range_sum = 0
+    for i in 0..10:
+        range_sum += i
+
+    # 2. `while` loop
+    let mut countdown = 5
+    while countdown > 0:
+        countdown -= 1
+
+    # 3. List[int] loop (bounds checks are proved safe & eliminated by mayon-verify)
+    let items = [5, 10, 15, 20]
+    let mut list_total = 0
+    for idx in 0..items.len():
+        list_total += items[idx]
+
+    print_int(range_sum)
+    print_int(list_total)
+    return range_sum + list_total

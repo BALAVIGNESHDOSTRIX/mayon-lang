@@ -1,0 +1,323 @@
+//! High-level IR (HIR) lowering for Mayon.
+//!
+//! Desugars `for i in start..end`, `+=`/`-=`, and `elif` chains into
+//! explicit `Let`, `While`, `If`, and `Assign` nodes.
+
+use mayon_lexer::Span;
+use mayon_parser::{
+    AssignOp, BinOp, Contract, Expr, FnDef, Item, Ownership, Program, Stmt, TypeExpr, UnaryOp,
+};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirProgram {
+    pub imports: Vec<String>,
+    pub functions: Vec<HirFn>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirContract {
+    Requires(HirExpr, Span),
+    Ensures(HirExpr, Span),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirFn {
+    pub exported: bool,
+    pub name: String,
+    pub params: Vec<(String, Ownership, TypeExpr, Span)>,
+    pub ret_type: Option<TypeExpr>,
+    pub contracts: Vec<HirContract>,
+    pub body: Vec<HirStmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirStmt {
+    Let {
+        name: String,
+        mutable: bool,
+        ty: Option<TypeExpr>,
+        value: HirExpr,
+        span: Span,
+    },
+    Assign {
+        target: String,
+        value: HirExpr,
+        span: Span,
+    },
+    Return {
+        value: Option<HirExpr>,
+        span: Span,
+    },
+    If {
+        cond: HirExpr,
+        then_body: Vec<HirStmt>,
+        else_body: Vec<HirStmt>,
+        span: Span,
+    },
+    While {
+        cond: HirExpr,
+        body: Vec<HirStmt>,
+        span: Span,
+    },
+    ExprStmt {
+        expr: HirExpr,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HirExpr {
+    Int(i64, Span),
+    Float(f64, Span),
+    Bool(bool, Span),
+    Str(String, Span),
+    Var(String, Span),
+    ListLit(Vec<HirExpr>, Span),
+    Index {
+        target: Box<HirExpr>,
+        index: Box<HirExpr>,
+        span: Span,
+    },
+    MethodCall {
+        target: Box<HirExpr>,
+        method: String,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+    Unary {
+        op: UnaryOp,
+        expr: Box<HirExpr>,
+        span: Span,
+    },
+    Binary {
+        op: BinOp,
+        lhs: Box<HirExpr>,
+        rhs: Box<HirExpr>,
+        span: Span,
+    },
+    Call {
+        callee: String,
+        args: Vec<HirExpr>,
+        span: Span,
+    },
+}
+
+/// Lowers an AST [`Program`] into a desugared [`HirProgram`].
+pub fn lower(program: &Program) -> HirProgram {
+    let mut imports = Vec::new();
+    let mut functions = Vec::new();
+    for item in &program.items {
+        match item {
+            Item::Import { module, .. } => imports.push(module.clone()),
+            Item::Function(f) => functions.push(lower_fn(f)),
+            Item::Struct(_) => {}
+        }
+    }
+    HirProgram { imports, functions }
+}
+
+fn lower_fn(f: &FnDef) -> HirFn {
+    HirFn {
+        exported: f.exported,
+        name: f.name.clone(),
+        params: f
+            .params
+            .iter()
+            .map(|p| (p.name.clone(), p.ownership, p.ty.clone(), p.span))
+            .collect(),
+        ret_type: f.ret_type.clone(),
+        contracts: f
+            .contracts
+            .iter()
+            .map(|c| match c {
+                Contract::Requires(e, s) => HirContract::Requires(lower_expr(e), *s),
+                Contract::Ensures(e, s) => HirContract::Ensures(lower_expr(e), *s),
+            })
+            .collect(),
+        body: lower_block(&f.body),
+        span: f.span,
+    }
+}
+
+fn lower_block(stmts: &[Stmt]) -> Vec<HirStmt> {
+    let mut out = Vec::new();
+    for stmt in stmts {
+        lower_stmt(stmt, &mut out);
+    }
+    out
+}
+
+fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
+    match stmt {
+        Stmt::Pass(_) => {}
+        Stmt::Let {
+            name,
+            mutable,
+            ty,
+            value,
+            span,
+        } => {
+            out.push(HirStmt::Let {
+                name: name.clone(),
+                mutable: *mutable,
+                ty: ty.clone(),
+                value: lower_expr(value),
+                span: *span,
+            });
+        }
+        Stmt::Assign {
+            target,
+            op,
+            value,
+            span,
+        } => {
+            let rhs = lower_expr(value);
+            let final_val = match op {
+                AssignOp::Eq => rhs,
+                AssignOp::PlusEq => HirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(HirExpr::Var(target.clone(), *span)),
+                    rhs: Box::new(rhs),
+                    span: *span,
+                },
+                AssignOp::MinusEq => HirExpr::Binary {
+                    op: BinOp::Sub,
+                    lhs: Box::new(HirExpr::Var(target.clone(), *span)),
+                    rhs: Box::new(rhs),
+                    span: *span,
+                },
+            };
+            out.push(HirStmt::Assign {
+                target: target.clone(),
+                value: final_val,
+                span: *span,
+            });
+        }
+        Stmt::Return { value, span } => {
+            out.push(HirStmt::Return {
+                value: value.as_ref().map(lower_expr),
+                span: *span,
+            });
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            elifs,
+            else_body,
+            span,
+        } => {
+            let mut cur_else = else_body.as_deref().map(lower_block).unwrap_or_default();
+            for (econd, ebody) in elifs.iter().rev() {
+                cur_else = vec![HirStmt::If {
+                    cond: lower_expr(econd),
+                    then_body: lower_block(ebody),
+                    else_body: cur_else,
+                    span: *span,
+                }];
+            }
+            out.push(HirStmt::If {
+                cond: lower_expr(cond),
+                then_body: lower_block(then_body),
+                else_body: cur_else,
+                span: *span,
+            });
+        }
+        Stmt::While { cond, body, span } => {
+            out.push(HirStmt::While {
+                cond: lower_expr(cond),
+                body: lower_block(body),
+                span: *span,
+            });
+        }
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+            span,
+        } => {
+            out.push(HirStmt::Let {
+                name: var.clone(),
+                mutable: true,
+                ty: None,
+                value: lower_expr(start),
+                span: *span,
+            });
+            let mut loop_body = lower_block(body);
+            loop_body.push(HirStmt::Assign {
+                target: var.clone(),
+                value: HirExpr::Binary {
+                    op: BinOp::Add,
+                    lhs: Box::new(HirExpr::Var(var.clone(), *span)),
+                    rhs: Box::new(HirExpr::Int(1, *span)),
+                    span: *span,
+                },
+                span: *span,
+            });
+            out.push(HirStmt::While {
+                cond: HirExpr::Binary {
+                    op: BinOp::Lt,
+                    lhs: Box::new(HirExpr::Var(var.clone(), *span)),
+                    rhs: Box::new(lower_expr(end)),
+                    span: *span,
+                },
+                body: loop_body,
+                span: *span,
+            });
+        }
+        Stmt::ExprStmt { expr, span } => {
+            out.push(HirStmt::ExprStmt {
+                expr: lower_expr(expr),
+                span: *span,
+            });
+        }
+    }
+}
+
+fn lower_expr(expr: &Expr) -> HirExpr {
+    match expr {
+        Expr::Int(v, s) => HirExpr::Int(*v, *s),
+        Expr::Float(v, s) => HirExpr::Float(*v, *s),
+        Expr::Bool(v, s) => HirExpr::Bool(*v, *s),
+        Expr::Str(v, s) => HirExpr::Str(v.clone(), *s),
+        Expr::Var(v, s) => HirExpr::Var(v.clone(), *s),
+        Expr::ListLit(elems, s) => HirExpr::ListLit(elems.iter().map(lower_expr).collect(), *s),
+        Expr::Index {
+            target,
+            index,
+            span,
+        } => HirExpr::Index {
+            target: Box::new(lower_expr(target)),
+            index: Box::new(lower_expr(index)),
+            span: *span,
+        },
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+            span,
+        } => HirExpr::MethodCall {
+            target: Box::new(lower_expr(target)),
+            method: method.clone(),
+            args: args.iter().map(lower_expr).collect(),
+            span: *span,
+        },
+        Expr::Unary { op, expr, span } => HirExpr::Unary {
+            op: *op,
+            expr: Box::new(lower_expr(expr)),
+            span: *span,
+        },
+        Expr::Binary { op, lhs, rhs, span } => HirExpr::Binary {
+            op: *op,
+            lhs: Box::new(lower_expr(lhs)),
+            rhs: Box::new(lower_expr(rhs)),
+            span: *span,
+        },
+        Expr::Call { callee, args, span } => HirExpr::Call {
+            callee: callee.clone(),
+            args: args.iter().map(lower_expr).collect(),
+            span: *span,
+        },
+    }
+}

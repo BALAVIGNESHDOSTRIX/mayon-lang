@@ -1,0 +1,12 @@
+# Heap List[int] with deterministic Drop and bounds-check-eliminated loop
+
+def main() -> int:
+    let nums = [0]
+    for i in 1..100_000:
+        nums.push(i)
+    let mut total = 0
+    for i in 0..nums.len():
+        total += nums[i]
+    print_str("Sum of 100,000 elements:")
+    print_int(total)
+    return total

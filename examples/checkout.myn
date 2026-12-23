@@ -1,0 +1,6 @@
+# Cross-team consumer importing Team A's opaque `payments.myni` interface
+
+import payments
+
+def main() -> int:
+    return charge(500)

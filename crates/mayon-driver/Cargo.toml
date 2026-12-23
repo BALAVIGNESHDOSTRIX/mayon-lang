@@ -1,0 +1,18 @@
+[package]
+name = "mayon-driver"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "mayon"
+path = "src/main.rs"
+
+[dependencies]
+mayon-lexer = { path = "../mayon-lexer" }
+mayon-parser = { path = "../mayon-parser" }
+mayon-hir = { path = "../mayon-hir" }
+mayon-typeck = { path = "../mayon-typeck" }
+mayon-borrowck = { path = "../mayon-borrowck" }
+mayon-verify = { path = "../mayon-verify" }
+mayon-codegen-cranelift = { path = "../mayon-codegen-cranelift" }
+mayon-migrate = { path = "../mayon-migrate" }

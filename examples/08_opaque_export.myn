@@ -1,0 +1,10 @@
+# 08. Opaque Cross-Team Package Export (`mayon build-lib`)
+# `internal_tax` stays private; only `export def calculate_total` and its
+# `requires` contract are emitted into `.myni`.
+
+def internal_tax(amount: int) -> int:
+    return amount / 10
+
+export def calculate_total(amount: int) -> int:
+    requires amount > 0
+    return amount + internal_tax(amount)

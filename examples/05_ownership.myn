@@ -1,0 +1,30 @@
+# 05. Ownership & Borrowing (own, ref, mut ref)
+
+def sum_ref(nums: ref List[int]) -> int:
+    let mut total = 0
+    for i in 0..nums.len():
+        total += nums[i]
+    return total
+
+def append_item(nums: mut ref List[int], val: int):
+    nums.push(val)
+
+def consume_label(label: own str) -> int:
+    print_str(label)
+    return 1
+
+def main() -> int:
+    let data = [1, 2, 3]
+    # Mutable borrow to push an item
+    append_item(data, 4)
+
+    # Multiple shared immutable borrows are safe
+    let s1 = sum_ref(data)
+    let s2 = sum_ref(data)
+
+    # Ownership transfer (`own`)
+    let msg = "Ownership check passed!"
+    let ok = consume_label(msg)
+
+    print_int(s1 + s2 + ok)
+    return s1 + s2 + ok

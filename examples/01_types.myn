@@ -1,0 +1,21 @@
+# 01. Primitive & Collection Types in Mayon
+
+def main() -> int:
+    # Explicit type annotations
+    let count: int = 42
+    let pi: float = 3.14159
+    let active: bool = true
+    let greeting: str = "Hello from Mayon!"
+
+    # Local type inference
+    let inferred_num = 100
+    let nums = [10, 20, 30]
+    nums.push(40)
+
+    print_str(greeting)
+    print_int(count + inferred_num)
+    print_int(nums.len())
+
+    if active and pi > 3.0:
+        return nums[0] + nums[3]
+    return 0

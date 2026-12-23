@@ -1,0 +1,4 @@
+[package]
+name = "mayon-lexer"
+version.workspace = true
+edition.workspace = true

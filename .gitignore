@@ -1,0 +1,11 @@
+/target/
+/docs/
+*.mylib
+*.myni
+*.obj
+*.exe
+*.pdb
+migration-report.md
+.vscode/
+.DS_Store
+Thumbs.db

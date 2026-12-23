@@ -1,0 +1,9 @@
+[package]
+name = "mayon-typeck"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+mayon-hir = { path = "../mayon-hir" }
+mayon-lexer = { path = "../mayon-lexer" }
+mayon-parser = { path = "../mayon-parser" }

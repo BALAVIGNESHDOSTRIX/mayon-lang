@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/mayon-lexer",
+    "crates/mayon-parser",
+    "crates/mayon-hir",
+    "crates/mayon-typeck",
+    "crates/mayon-borrowck",
+    "crates/mayon-verify",
+    "crates/mayon-codegen-cranelift",
+    "crates/mayon-migrate",
+    "crates/mayon-driver",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"

@@ -1,0 +1,42 @@
+Business Source License 1.1
+
+Licensor: Balavignesh / Mayon Contributors
+Licensed Work: Mayon Compiler and Toolchain
+
+The Licensed Work is all source code, documentation, and binaries in this repository.
+
+Additional Use Grant:
+You may use, copy, modify, and distribute the Licensed Work free of charge for:
+1. Non-production, personal, educational, or evaluation use; and
+2. Internal commercial production use by any organization with less than
+   USD $1,000,000 in annual gross revenue (and fewer than 250 employees),
+provided that you do NOT offer the Licensed Work (in whole or in part) as a
+competing hosted compiler, SaaS, or commercial package-registry service.
+
+Change Date: 2030-12-23
+Change License: Apache License, Version 2.0
+
+Commercial Licensing:
+Organizations at or above USD $1,000,000 in annual gross revenue, or anyone
+wishing to offer commercial hosted/enterprise services built on the Licensed Work,
+must obtain a commercial license from the Licensor:
+  Email: balavignesh@infidos.com / crystelpheonix@gmail.com
+
+Standard BSL 1.1 Terms:
+Subject to the Additional Use Grant above, Licensor hereby grants you a
+non-exclusive, worldwide, royalty-free license to make, use, sell, offer for
+sale, import, and otherwise run the Licensed Work, solely as permitted by this
+License, until the Change Date. Effective on the Change Date, the Licensed Work
+will be licensed under the Change License, and you may use the Licensed Work
+under the terms of the Change License.
+
+If you violate the terms of this License, your rights under this License
+terminate automatically unless you cure the violation within 30 days of notice.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,13 @@
+# Example opaque cross-team package with Rattle-style contracts
+
+def internal_fee(amount: int) -> int:
+    return amount / 100
+
+export def charge(amount: int) -> int:
+    requires amount > 0
+    return amount + internal_fee(amount)
+
+def main() -> int:
+    let total = charge(1000)
+    print_int(total)
+    return total

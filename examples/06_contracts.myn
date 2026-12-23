@@ -1,0 +1,17 @@
+# 06. Rattle-Style Contracts (requires / ensures)
+
+def safe_divide(a: int, b: int) -> int:
+    requires b != 0
+    ensures result * b <= a
+    return a / b
+
+def clamp_positive(x: int) -> int:
+    requires x >= 0
+    ensures result >= 0
+    return x
+
+def main() -> int:
+    let q = safe_divide(100, 4)
+    let c = clamp_positive(25)
+    print_int(q + c)
+    return q + c
