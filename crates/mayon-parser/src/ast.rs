@@ -12,6 +12,17 @@ pub enum Item {
     Import { module: String, span: Span },
     Function(FnDef),
     Struct(StructDef),
+    Impl {
+        target: String,
+        methods: Vec<FnDef>,
+        span: Span,
+    },
+    ExternFn {
+        name: String,
+        params: Vec<Param>,
+        ret_type: Option<TypeExpr>,
+        span: Span,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +43,7 @@ pub enum Contract {
 pub struct FnDef {
     pub exported: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub ret_type: Option<TypeExpr>,
     pub contracts: Vec<Contract>,
@@ -83,6 +95,22 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
+    FieldAssign {
+        target: Expr,
+        field: String,
+        op: AssignOp,
+        value: Expr,
+        span: Span,
+    },
+    IndexAssign {
+        target: Expr,
+        index: Expr,
+        op: AssignOp,
+        value: Expr,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     Return {
         value: Option<Expr>,
         span: Span,
@@ -155,6 +183,11 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    FieldAccess {
+        target: Box<Expr>,
+        field: String,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
@@ -184,6 +217,7 @@ impl Expr {
             | Expr::ListLit(_, s) => *s,
             Expr::Index { span, .. }
             | Expr::MethodCall { span, .. }
+            | Expr::FieldAccess { span, .. }
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. } => *span,

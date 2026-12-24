@@ -284,6 +284,7 @@ version = "0.1.0"
 dependencies = [
  "mayon-hir",
  "mayon-lexer",
+ "mayon-mir",
  "mayon-parser",
  "mayon-typeck",
 ]
@@ -301,6 +302,7 @@ dependencies = [
  "mayon-hir",
  "mayon-lexer",
  "mayon-parser",
+ "mayon-rt",
  "mayon-typeck",
 ]
 
@@ -314,6 +316,7 @@ dependencies = [
  "mayon-lexer",
  "mayon-migrate",
  "mayon-parser",
+ "mayon-rt",
  "mayon-typeck",
  "mayon-verify",
 ]
@@ -335,11 +338,25 @@ name = "mayon-migrate"
 version = "0.1.0"
 
 [[package]]
+name = "mayon-mir"
+version = "0.1.0"
+dependencies = [
+ "mayon-hir",
+ "mayon-lexer",
+ "mayon-parser",
+ "mayon-typeck",
+]
+
+[[package]]
 name = "mayon-parser"
 version = "0.1.0"
 dependencies = [
  "mayon-lexer",
 ]
+
+[[package]]
+name = "mayon-rt"
+version = "0.1.0"
 
 [[package]]
 name = "mayon-typeck"

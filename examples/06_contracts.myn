@@ -1,4 +1,4 @@
-# 06. Rattle-Style Contracts (requires / ensures)
+# 06. Compile-Time Contracts (requires / ensures)
 
 def safe_divide(a: int, b: int) -> int:
     requires b != 0

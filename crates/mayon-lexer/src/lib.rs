@@ -343,6 +343,7 @@ impl<'a> Lexer<'a> {
             "interface" => TokenKind::Interface,
             "impl" => TokenKind::Impl,
             "export" => TokenKind::Export,
+            "extern" => TokenKind::Extern,
             "import" => TokenKind::Import,
             "from" => TokenKind::From,
             "as" => TokenKind::As,
@@ -549,12 +550,12 @@ def foo():
 
     #[test]
     fn test_operators_and_literals() {
-        let src = "x += 10_000\ny -= 3.14\nfor i in 0..10:\n    s = \"hello\\n\"\n    ok = a == b and c != d and e <= f and g >= h\n";
+        let src = "x += 10_000\ny -= 3.25\nfor i in 0..10:\n    s = \"hello\\n\"\n    ok = a == b and c != d and e <= f and g >= h\n";
         let got = kinds(src).unwrap();
         assert!(got.contains(&TokenKind::PlusEq));
         assert!(got.contains(&TokenKind::IntLit(10_000)));
         assert!(got.contains(&TokenKind::MinusEq));
-        assert!(got.contains(&TokenKind::FloatLit(3.14)));
+        assert!(got.contains(&TokenKind::FloatLit(3.25)));
         assert!(got.contains(&TokenKind::DotDot));
         assert!(got.contains(&TokenKind::StrLit("hello\n".into())));
         assert!(got.contains(&TokenKind::EqEq));

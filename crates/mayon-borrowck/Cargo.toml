@@ -7,6 +7,7 @@ edition.workspace = true
 mayon-lexer = { path = "../mayon-lexer" }
 mayon-parser = { path = "../mayon-parser" }
 mayon-typeck = { path = "../mayon-typeck" }
+mayon-mir = { path = "../mayon-mir" }
 
 [dev-dependencies]
 mayon-hir = { path = "../mayon-hir" }

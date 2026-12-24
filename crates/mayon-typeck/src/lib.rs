@@ -1,19 +1,21 @@
 //! Static type checker, `.myni` interface loader, and inference for Mayon HIR.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use mayon_hir::{lower, HirContract, HirExpr, HirFn, HirProgram, HirStmt};
 use mayon_lexer::{tokenize, Span};
 use mayon_parser::{parse, BinOp, Ownership, TypeExpr, UnaryOp};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Ty {
     I64,
     F64,
     Bool,
     Str,
-    ListInt,
+    List(Box<Ty>),
+    Dict(Box<Ty>, Box<Ty>),
+    Struct(usize),
     Void,
 }
 
@@ -24,7 +26,9 @@ impl fmt::Display for Ty {
             Ty::F64 => write!(f, "float"),
             Ty::Bool => write!(f, "bool"),
             Ty::Str => write!(f, "str"),
-            Ty::ListInt => write!(f, "List[int]"),
+            Ty::List(inner) => write!(f, "List[{}]", inner),
+            Ty::Dict(k, v) => write!(f, "Dict[{}, {}]", k, v),
+            Ty::Struct(id) => write!(f, "struct#{}", id),
             Ty::Void => write!(f, "void"),
         }
     }
@@ -57,7 +61,14 @@ pub struct ExternalFn {
 }
 
 #[derive(Debug, Clone)]
+pub struct TypedStruct {
+    pub name: String,
+    pub fields: Vec<(String, Ty)>,
+}
+
+#[derive(Debug, Clone)]
 pub struct TypedProgram {
+    pub structs: Vec<TypedStruct>,
     pub functions: Vec<TypedFn>,
     pub externals: Vec<ExternalFn>,
 }
@@ -92,6 +103,21 @@ pub enum TypedStmt {
         value: TypedExpr,
         span: Span,
     },
+    FieldAssign {
+        target: TypedExpr,
+        struct_id: usize,
+        field_idx: usize,
+        value: TypedExpr,
+        span: Span,
+    },
+    IndexAssign {
+        target: TypedExpr,
+        index: TypedExpr,
+        value: TypedExpr,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     Return {
         value: Option<TypedExpr>,
         span: Span,
@@ -138,6 +164,15 @@ pub enum TypedExprKind {
         method: String,
         args: Vec<TypedExpr>,
     },
+    StructInit {
+        struct_id: usize,
+        args: Vec<TypedExpr>,
+    },
+    FieldAccess {
+        target: Box<TypedExpr>,
+        struct_id: usize,
+        field_idx: usize,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<TypedExpr>,
@@ -159,7 +194,7 @@ struct FnSig {
     ret: Ty,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct VarInfo {
     ty: Ty,
     mutable: bool,
@@ -242,77 +277,242 @@ pub fn check_with_imports(
             ret: Ty::Void,
         },
     );
+    fns.insert(
+        "print_float".to_string(),
+        FnSig {
+            params: vec![Ty::F64],
+            ret: Ty::Void,
+        },
+    );
+    fns.insert(
+        "print_bool".to_string(),
+        FnSig {
+            params: vec![Ty::Bool],
+            ret: Ty::Void,
+        },
+    );
+    fns.insert(
+        "fs_write".to_string(),
+        FnSig {
+            params: vec![Ty::Str, Ty::Str],
+            ret: Ty::Bool,
+        },
+    );
+    fns.insert(
+        "fs_read".to_string(),
+        FnSig {
+            params: vec![Ty::Str],
+            ret: Ty::Str,
+        },
+    );
+    fns.insert(
+        "fs_exists".to_string(),
+        FnSig {
+            params: vec![Ty::Str],
+            ret: Ty::Bool,
+        },
+    );
+    fns.insert(
+        "fs_remove".to_string(),
+        FnSig {
+            params: vec![Ty::Str],
+            ret: Ty::Bool,
+        },
+    );
+    fns.insert(
+        "env_get".to_string(),
+        FnSig {
+            params: vec![Ty::Str],
+            ret: Ty::Str,
+        },
+    );
+    fns.insert(
+        "time_now_ms".to_string(),
+        FnSig {
+            params: vec![],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "last_error".to_string(),
+        FnSig {
+            params: vec![],
+            ret: Ty::Str,
+        },
+    );
+    fns.insert(
+        "clear_error".to_string(),
+        FnSig {
+            params: vec![],
+            ret: Ty::Void,
+        },
+    );
+    fns.insert(
+        "dict_new".to_string(),
+        FnSig {
+            params: vec![],
+            ret: Ty::Dict(Box::new(Ty::Str), Box::new(Ty::I64)),
+        },
+    );
 
     for ext in externals {
         fns.insert(
             ext.name.clone(),
             FnSig {
-                params: ext.params.iter().map(|(_, _, t)| *t).collect(),
-                ret: ext.ret_type,
+                params: ext.params.iter().map(|(_, _, t)| t.clone()).collect(),
+                ret: ext.ret_type.clone(),
             },
         );
     }
 
+    let mut struct_ids: HashMap<String, usize> = HashMap::new();
+    for (idx, s) in hir.structs.iter().enumerate() {
+        struct_ids.insert(s.name.clone(), idx);
+    }
+    let mut typed_structs = Vec::with_capacity(hir.structs.len());
+    for s in &hir.structs {
+        let mut fields = Vec::with_capacity(s.fields.len());
+        for (fname, fte) in &s.fields {
+            fields.push((fname.clone(), resolve_type(fte, &struct_ids)?));
+        }
+        typed_structs.push(TypedStruct {
+            name: s.name.clone(),
+            fields,
+        });
+    }
+
+    let mut all_externals = externals.to_vec();
+    for ext in &hir.extern_fns {
+        let mut typed_params = Vec::with_capacity(ext.params.len());
+        let mut sig_params = Vec::with_capacity(ext.params.len());
+        for (pname, pown, te, _) in &ext.params {
+            let ty = resolve_type(te, &struct_ids)?;
+            sig_params.push(ty.clone());
+            typed_params.push((pname.clone(), *pown, ty));
+        }
+        let ret = match &ext.ret_type {
+            Some(te) => resolve_type(te, &struct_ids)?,
+            None => Ty::Void,
+        };
+        fns.insert(
+            ext.name.clone(),
+            FnSig {
+                params: sig_params,
+                ret: ret.clone(),
+            },
+        );
+        all_externals.push(ExternalFn {
+            name: ext.name.clone(),
+            params: typed_params,
+            ret_type: ret,
+            contracts: vec![],
+        });
+    }
+
+    let mut generic_fns: HashMap<String, HirFn> = HashMap::new();
+    let mut concrete_hir_fns: Vec<&HirFn> = Vec::new();
     for f in &hir.functions {
+        if !f.type_params.is_empty() {
+            generic_fns.insert(f.name.clone(), f.clone());
+            continue;
+        }
         let mut params = Vec::with_capacity(f.params.len());
         for (_, _, te, _) in &f.params {
-            params.push(resolve_type(te)?);
+            params.push(resolve_type(te, &struct_ids)?);
         }
         let ret = match &f.ret_type {
-            Some(te) => resolve_type(te)?,
+            Some(te) => resolve_type(te, &struct_ids)?,
             None => Ty::Void,
         };
         fns.insert(f.name.clone(), FnSig { params, ret });
+        concrete_hir_fns.push(f);
     }
 
-    let mut typed_fns = Vec::with_capacity(hir.functions.len());
-    for f in &hir.functions {
-        typed_fns.push(check_fn(f, &fns)?);
+    let mut mono = MonoState {
+        fns,
+        mono_fns: Vec::new(),
+        instantiated: HashSet::new(),
+    };
+    let ctx = CheckCtx {
+        generic_fns: &generic_fns,
+        struct_ids: &struct_ids,
+        structs: &typed_structs,
+    };
+
+    let mut typed_fns = Vec::with_capacity(concrete_hir_fns.len());
+    for f in concrete_hir_fns {
+        typed_fns.push(check_fn(f, &ctx, &mut mono)?);
     }
+    typed_fns.extend(mono.mono_fns);
 
     Ok(TypedProgram {
+        structs: typed_structs,
         functions: typed_fns,
-        externals: externals.to_vec(),
+        externals: all_externals,
     })
 }
 
-fn resolve_type(te: &TypeExpr) -> Result<Ty, TypeError> {
+struct MonoState {
+    fns: HashMap<String, FnSig>,
+    mono_fns: Vec<TypedFn>,
+    instantiated: HashSet<String>,
+}
+
+struct CheckCtx<'a> {
+    generic_fns: &'a HashMap<String, HirFn>,
+    struct_ids: &'a HashMap<String, usize>,
+    structs: &'a [TypedStruct],
+}
+
+fn resolve_type(te: &TypeExpr, struct_ids: &HashMap<String, usize>) -> Result<Ty, TypeError> {
     match te.name.as_str() {
         "int" | "i64" => Ok(Ty::I64),
         "float" | "f64" => Ok(Ty::F64),
         "bool" => Ok(Ty::Bool),
         "str" => Ok(Ty::Str),
-        "List" if te.args.len() == 1 && matches!(te.args[0].name.as_str(), "int" | "i64") => {
-            Ok(Ty::ListInt)
+        "List" if te.args.len() == 1 => {
+            let elem = resolve_type(&te.args[0], struct_ids)?;
+            Ok(Ty::List(Box::new(elem)))
         }
-        other => Err(TypeError {
-            message: format!("unknown type '{}'", other),
-            span: te.span,
-        }),
+        "Dict" if te.args.len() == 2 => {
+            let k = resolve_type(&te.args[0], struct_ids)?;
+            let v = resolve_type(&te.args[1], struct_ids)?;
+            Ok(Ty::Dict(Box::new(k), Box::new(v)))
+        }
+        other => {
+            if let Some(&sid) = struct_ids.get(other) {
+                Ok(Ty::Struct(sid))
+            } else {
+                Err(TypeError {
+                    message: format!("unknown type '{}'", other),
+                    span: te.span,
+                })
+            }
+        }
     }
 }
 
-fn check_fn(f: &HirFn, fns: &HashMap<String, FnSig>) -> Result<TypedFn, TypeError> {
-    let sig = &fns[&f.name];
+fn check_fn(f: &HirFn, ctx: &CheckCtx<'_>, mono: &mut MonoState) -> Result<TypedFn, TypeError> {
+    let sig = mono.fns[&f.name].clone();
     let mut scopes: Vec<HashMap<String, VarInfo>> = vec![HashMap::new()];
     let mut typed_params = Vec::with_capacity(f.params.len());
 
-    for ((pname, pown, _, _), &pty) in f.params.iter().zip(sig.params.iter()) {
+    for ((pname, pown, _, _), pty) in f.params.iter().zip(sig.params.iter()) {
         scopes[0].insert(
             pname.clone(),
             VarInfo {
-                ty: pty,
+                ty: pty.clone(),
                 mutable: matches!(pown, Ownership::MutRef),
             },
         );
-        typed_params.push((pname.clone(), *pown, pty));
+        typed_params.push((pname.clone(), *pown, pty.clone()));
     }
 
     let mut typed_contracts = Vec::with_capacity(f.contracts.len());
     for c in &f.contracts {
         match c {
             HirContract::Requires(e, span) => {
-                let te = check_expr(e, &scopes, fns)?;
+                let te = check_expr(e, &scopes, ctx, mono)?;
                 if te.ty != Ty::Bool {
                     return Err(TypeError {
                         message: format!("requires contract must be bool, found {}", te.ty),
@@ -327,12 +527,12 @@ fn check_fn(f: &HirFn, fns: &HashMap<String, FnSig>) -> Result<TypedFn, TypeErro
                     scopes.last_mut().unwrap().insert(
                         "result".to_string(),
                         VarInfo {
-                            ty: sig.ret,
+                            ty: sig.ret.clone(),
                             mutable: false,
                         },
                     );
                 }
-                let te = check_expr(e, &scopes, fns);
+                let te = check_expr(e, &scopes, ctx, mono);
                 scopes.pop();
                 let te = te?;
                 if te.ty != Ty::Bool {
@@ -346,7 +546,7 @@ fn check_fn(f: &HirFn, fns: &HashMap<String, FnSig>) -> Result<TypedFn, TypeErro
         }
     }
 
-    let body = check_block(&f.body, sig.ret, &mut scopes, fns)?;
+    let body = check_block(&f.body, &sig.ret, false, &mut scopes, ctx, mono)?;
 
     Ok(TypedFn {
         exported: f.exported,
@@ -361,8 +561,8 @@ fn check_fn(f: &HirFn, fns: &HashMap<String, FnSig>) -> Result<TypedFn, TypeErro
 
 fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo> {
     for scope in scopes.iter().rev() {
-        if let Some(&info) = scope.get(name) {
-            return Some(info);
+        if let Some(info) = scope.get(name) {
+            return Some(info.clone());
         }
     }
     None
@@ -370,14 +570,16 @@ fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo
 
 fn check_block(
     stmts: &[HirStmt],
-    expected_ret: Ty,
+    expected_ret: &Ty,
+    in_loop: bool,
     scopes: &mut Vec<HashMap<String, VarInfo>>,
-    fns: &HashMap<String, FnSig>,
+    ctx: &CheckCtx<'_>,
+    mono: &mut MonoState,
 ) -> Result<Vec<TypedStmt>, TypeError> {
     scopes.push(HashMap::new());
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
-        out.push(check_stmt(s, expected_ret, scopes, fns)?);
+        out.push(check_stmt(s, expected_ret, in_loop, scopes, ctx, mono)?);
     }
     scopes.pop();
     Ok(out)
@@ -385,9 +587,11 @@ fn check_block(
 
 fn check_stmt(
     stmt: &HirStmt,
-    expected_ret: Ty,
+    expected_ret: &Ty,
+    in_loop: bool,
     scopes: &mut Vec<HashMap<String, VarInfo>>,
-    fns: &HashMap<String, FnSig>,
+    ctx: &CheckCtx<'_>,
+    mono: &mut MonoState,
 ) -> Result<TypedStmt, TypeError> {
     match stmt {
         HirStmt::Let {
@@ -397,10 +601,16 @@ fn check_stmt(
             value,
             span,
         } => {
-            let val = check_expr(value, scopes, fns)?;
+            let mut val = check_expr(value, scopes, ctx, mono)?;
             let final_ty = if let Some(te) = ty {
-                let ann = resolve_type(te)?;
-                if ann != val.ty {
+                let ann = resolve_type(te, ctx.struct_ids)?;
+                if (matches!(ann, Ty::List(_))
+                    && matches!(&val.kind, TypedExprKind::ListLit(elems) if elems.is_empty()))
+                    || (matches!(ann, Ty::Dict(_, _))
+                        && matches!(&val.kind, TypedExprKind::Call { callee, args } if callee == "dict_new" && args.is_empty()))
+                {
+                    val.ty = ann.clone();
+                } else if ann != val.ty {
                     return Err(TypeError {
                         message: format!(
                             "type mismatch in let '{}': expected {}, found {}",
@@ -411,12 +621,12 @@ fn check_stmt(
                 }
                 ann
             } else {
-                val.ty
+                val.ty.clone()
             };
             scopes.last_mut().unwrap().insert(
                 name.clone(),
                 VarInfo {
-                    ty: final_ty,
+                    ty: final_ty.clone(),
                     mutable: *mutable,
                 },
             );
@@ -442,7 +652,7 @@ fn check_stmt(
                     span: *span,
                 });
             }
-            let val = check_expr(value, scopes, fns)?;
+            let val = check_expr(value, scopes, ctx, mono)?;
             if val.ty != info.ty {
                 return Err(TypeError {
                     message: format!(
@@ -458,11 +668,119 @@ fn check_stmt(
                 span: *span,
             })
         }
+        HirStmt::FieldAssign {
+            target,
+            field,
+            value,
+            span,
+        } => {
+            if let HirExpr::Var(vname, vspan) = target {
+                if let Some(info) = lookup_var(scopes, vname) {
+                    if !info.mutable {
+                        return Err(TypeError {
+                            message: format!("cannot mutate field on immutable variable '{}'", vname),
+                            span: *vspan,
+                        });
+                    }
+                }
+            }
+            let ttarget = check_expr(target, scopes, ctx, mono)?;
+            let Ty::Struct(sid) = ttarget.ty else {
+                return Err(TypeError {
+                    message: format!("cannot assign field '{}' on type {}", field, ttarget.ty),
+                    span: *span,
+                });
+            };
+            let sdef = &ctx.structs[sid];
+            let Some((fidx, (_, fty))) = sdef
+                .fields
+                .iter()
+                .enumerate()
+                .find(|(_, (fname, _))| fname == field)
+            else {
+                return Err(TypeError {
+                    message: format!("struct '{}' has no field '{}'", sdef.name, field),
+                    span: *span,
+                });
+            };
+            let tval = check_expr(value, scopes, ctx, mono)?;
+            if tval.ty != *fty {
+                return Err(TypeError {
+                    message: format!(
+                        "type mismatch in field '{}.{}': expected {}, found {}",
+                        sdef.name, field, fty, tval.ty
+                    ),
+                    span: *span,
+                });
+            }
+            Ok(TypedStmt::FieldAssign {
+                target: ttarget,
+                struct_id: sid,
+                field_idx: fidx,
+                value: tval,
+                span: *span,
+            })
+        }
+        HirStmt::IndexAssign {
+            target,
+            index,
+            value,
+            span,
+        } => {
+            let ttarget = check_expr(target, scopes, ctx, mono)?;
+            let Ty::List(elem_ty) = &ttarget.ty else {
+                return Err(TypeError {
+                    message: format!("cannot index-assign into type {}", ttarget.ty),
+                    span: *span,
+                });
+            };
+            let tidx = check_expr(index, scopes, ctx, mono)?;
+            if tidx.ty != Ty::I64 {
+                return Err(TypeError {
+                    message: format!("list index must be int, found {}", tidx.ty),
+                    span: tidx.span,
+                });
+            }
+            let tval = check_expr(value, scopes, ctx, mono)?;
+            if tval.ty != **elem_ty {
+                return Err(TypeError {
+                    message: format!(
+                        "{} element must be {}, found {}",
+                        ttarget.ty, elem_ty, tval.ty
+                    ),
+                    span: tval.span,
+                });
+            }
+            Ok(TypedStmt::IndexAssign {
+                target: ttarget,
+                index: tidx,
+                value: tval,
+                span: *span,
+            })
+        }
+        HirStmt::Break(span) => {
+            if !in_loop {
+                return Err(TypeError {
+                    message: "`break` used outside of a loop".to_string(),
+                    span: *span,
+                });
+            }
+            Ok(TypedStmt::Break(*span))
+        }
+        HirStmt::Continue(span) => {
+            if !in_loop {
+                return Err(TypeError {
+                    message: "`continue` used outside of a loop".to_string(),
+                    span: *span,
+                });
+            }
+            Ok(TypedStmt::Continue(*span))
+        }
         HirStmt::Return { value, span } => {
             let typed_val = match value {
                 Some(e) => {
-                    let te = check_expr(e, scopes, fns)?;
-                    if te.ty != expected_ret {
+                    let te = check_expr(e, scopes, ctx, mono)?;
+                    if te.ty != *expected_ret {
                         return Err(TypeError {
                             message: format!(
                                 "return type mismatch: expected {}, found {}",
@@ -474,7 +792,7 @@ fn check_stmt(
                     Some(te)
                 }
                 None => {
-                    if expected_ret != Ty::Void {
+                    if *expected_ret != Ty::Void {
                         return Err(TypeError {
                             message: format!("expected return value of type {}", expected_ret),
                             span: *span,
@@ -494,15 +812,15 @@ fn check_stmt(
             else_body,
             span,
         } => {
-            let tcond = check_expr(cond, scopes, fns)?;
+            let tcond = check_expr(cond, scopes, ctx, mono)?;
             if tcond.ty != Ty::Bool {
                 return Err(TypeError {
                     message: format!("if condition must be bool, found {}", tcond.ty),
                     span: tcond.span,
                 });
             }
-            let tthen = check_block(then_body, expected_ret, scopes, fns)?;
-            let telse = check_block(else_body, expected_ret, scopes, fns)?;
+            let tthen = check_block(then_body, expected_ret, in_loop, scopes, ctx, mono)?;
+            let telse = check_block(else_body, expected_ret, in_loop, scopes, ctx, mono)?;
             Ok(TypedStmt::If {
                 cond: tcond,
                 then_body: tthen,
@@ -511,14 +829,14 @@ fn check_stmt(
             })
         }
         HirStmt::While { cond, body, span } => {
-            let tcond = check_expr(cond, scopes, fns)?;
+            let tcond = check_expr(cond, scopes, ctx, mono)?;
             if tcond.ty != Ty::Bool {
                 return Err(TypeError {
                     message: format!("while condition must be bool, found {}", tcond.ty),
                     span: tcond.span,
                 });
             }
-            let tbody = check_block(body, expected_ret, scopes, fns)?;
+            let tbody = check_block(body, expected_ret, true, scopes, ctx, mono)?;
             Ok(TypedStmt::While {
                 cond: tcond,
                 body: tbody,
@@ -526,7 +844,7 @@ fn check_stmt(
             })
         }
         HirStmt::ExprStmt { expr, span } => {
-            let texpr = check_expr(expr, scopes, fns)?;
+            let texpr = check_expr(expr, scopes, ctx, mono)?;
             Ok(TypedStmt::ExprStmt {
                 expr: texpr,
                 span: *span,
@@ -538,7 +856,8 @@ fn check_stmt(
 fn check_expr(
     expr: &HirExpr,
     scopes: &[HashMap<String, VarInfo>],
-    fns: &HashMap<String, FnSig>,
+    ctx: &CheckCtx<'_>,
+    mono: &mut MonoState,
 ) -> Result<TypedExpr, TypeError> {
     match expr {
         HirExpr::Int(v, s) => Ok(TypedExpr {
@@ -573,12 +892,25 @@ fn check_expr(
             })
         }
         HirExpr::ListLit(elems, s) => {
+            if elems.is_empty() {
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::ListLit(vec![]),
+                    ty: Ty::List(Box::new(Ty::I64)),
+                    span: *s,
+                });
+            }
+            let first = check_expr(&elems[0], scopes, ctx, mono)?;
+            let elem_ty = first.ty.clone();
             let mut telems = Vec::with_capacity(elems.len());
-            for e in elems {
-                let te = check_expr(e, scopes, fns)?;
-                if te.ty != Ty::I64 {
+            telems.push(first);
+            for e in &elems[1..] {
+                let te = check_expr(e, scopes, ctx, mono)?;
+                if te.ty != elem_ty {
                     return Err(TypeError {
-                        message: format!("List[int] element must be int, found {}", te.ty),
+                        message: format!(
+                            "List[{}] element must be {}, found {}",
+                            elem_ty, elem_ty, te.ty
+                        ),
                         span: te.span,
                     });
                 }
@@ -586,7 +918,7 @@ fn check_expr(
             }
             Ok(TypedExpr {
                 kind: TypedExprKind::ListLit(telems),
-                ty: Ty::ListInt,
+                ty: Ty::List(Box::new(elem_ty)),
                 span: *s,
             })
         }
@@ -595,27 +927,28 @@ fn check_expr(
             index,
             span,
         } => {
-            let ttarget = check_expr(target, scopes, fns)?;
-            if ttarget.ty != Ty::ListInt {
+            let ttarget = check_expr(target, scopes, ctx, mono)?;
+            let Ty::List(elem_ty) = &ttarget.ty else {
                 return Err(TypeError {
                     message: format!("cannot index into type {}", ttarget.ty),
                     span: *span,
                 });
-            }
-            let tidx = check_expr(index, scopes, fns)?;
+            };
+            let tidx = check_expr(index, scopes, ctx, mono)?;
             if tidx.ty != Ty::I64 {
                 return Err(TypeError {
                     message: format!("list index must be int, found {}", tidx.ty),
                     span: tidx.span,
                 });
             }
+            let res_ty = (**elem_ty).clone();
             Ok(TypedExpr {
                 kind: TypedExprKind::Index {
                     target: Box::new(ttarget),
                     index: Box::new(tidx),
                     bounds_checked: true,
                 },
-                ty: Ty::I64,
+                ty: res_ty,
                 span: *span,
             })
         }
@@ -625,9 +958,9 @@ fn check_expr(
             args,
             span,
         } => {
-            let ttarget = check_expr(target, scopes, fns)?;
-            match (ttarget.ty, method.as_str()) {
-                (Ty::ListInt, "len") if args.is_empty() => Ok(TypedExpr {
+            let ttarget = check_expr(target, scopes, ctx, mono)?;
+            match (&ttarget.ty, method.as_str()) {
+                (Ty::List(_), "len") if args.is_empty() => Ok(TypedExpr {
                     kind: TypedExprKind::MethodCall {
                         target: Box::new(ttarget),
                         method: method.clone(),
@@ -636,11 +969,12 @@ fn check_expr(
                     ty: Ty::I64,
                     span: *span,
                 }),
-                (Ty::ListInt, "push") if args.len() == 1 => {
-                    let targ = check_expr(&args[0], scopes, fns)?;
-                    if targ.ty != Ty::I64 {
+                (Ty::List(elem_ty), "push") if args.len() == 1 => {
+                    let expected = (**elem_ty).clone();
+                    let targ = check_expr(&args[0], scopes, ctx, mono)?;
+                    if targ.ty != expected {
                         return Err(TypeError {
-                            message: format!("push() expects int, found {}", targ.ty),
+                            message: format!("push() expects {}, found {}", expected, targ.ty),
                             span: targ.span,
                         });
                     }
@@ -651,6 +985,142 @@ fn check_expr(
                             args: vec![targ],
                         },
                         ty: Ty::Void,
+                        span: *span,
+                    })
+                }
+                (Ty::Dict(k_ty, v_ty), "set") if args.len() == 2 => {
+                    let ek = (**k_ty).clone();
+                    let ev = (**v_ty).clone();
+                    let k = check_expr(&args[0], scopes, ctx, mono)?;
+                    let v = check_expr(&args[1], scopes, ctx, mono)?;
+                    if k.ty != ek || v.ty != ev {
+                        return Err(TypeError {
+                            message: format!(
+                                "Dict.set(k, v) expects ({}, {}), found ({}, {})",
+                                ek, ev, k.ty, v.ty
+                            ),
+                            span: *span,
+                        });
+                    }
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            target: Box::new(ttarget),
+                            method: method.clone(),
+                            args: vec![k, v],
+                        },
+                        ty: Ty::Void,
+                        span: *span,
+                    })
+                }
+                (Ty::Dict(k_ty, v_ty), "get") if args.len() == 1 => {
+                    let ek = (**k_ty).clone();
+                    let ev = (**v_ty).clone();
+                    let k = check_expr(&args[0], scopes, ctx, mono)?;
+                    if k.ty != ek {
+                        return Err(TypeError {
+                            message: format!("Dict.get(k) expects {}, found {}", ek, k.ty),
+                            span: k.span,
+                        });
+                    }
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            target: Box::new(ttarget),
+                            method: method.clone(),
+                            args: vec![k],
+                        },
+                        ty: ev,
+                        span: *span,
+                    })
+                }
+                (Ty::Dict(k_ty, _), "has") if args.len() == 1 => {
+                    let ek = (**k_ty).clone();
+                    let k = check_expr(&args[0], scopes, ctx, mono)?;
+                    if k.ty != ek {
+                        return Err(TypeError {
+                            message: format!("Dict.has(k) expects {}, found {}", ek, k.ty),
+                            span: k.span,
+                        });
+                    }
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::MethodCall {
+                            target: Box::new(ttarget),
+                            method: method.clone(),
+                            args: vec![k],
+                        },
+                        ty: Ty::Bool,
+                        span: *span,
+                    })
+                }
+                (Ty::Dict(_, _), "len") if args.is_empty() => Ok(TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        target: Box::new(ttarget),
+                        method: method.clone(),
+                        args: vec![],
+                    },
+                    ty: Ty::I64,
+                    span: *span,
+                }),
+                (Ty::Str, "len") if args.is_empty() => Ok(TypedExpr {
+                    kind: TypedExprKind::MethodCall {
+                        target: Box::new(ttarget),
+                        method: method.clone(),
+                        args: vec![],
+                    },
+                    ty: Ty::I64,
+                    span: *span,
+                }),
+                (Ty::Struct(sid), _) => {
+                    let sid = *sid;
+                    let mangled = format!("{}__{}", ctx.structs[sid].name, method);
+                    let sig = mono.fns.get(&mangled).cloned().ok_or_else(|| TypeError {
+                        message: format!(
+                            "struct '{}' has no method '{}'",
+                            ctx.structs[sid].name, method
+                        ),
+                        span: *span,
+                    })?;
+                    if args.len() + 1 != sig.params.len() {
+                        return Err(TypeError {
+                            message: format!(
+                                "method '{}.{}' expects {} args, got {}",
+                                ctx.structs[sid].name,
+                                method,
+                                sig.params.len().saturating_sub(1),
+                                args.len()
+                            ),
+                            span: *span,
+                        });
+                    }
+                    if ttarget.ty != sig.params[0] {
+                        return Err(TypeError {
+                            message: format!(
+                                "method '{}.{}' receiver mismatch: expected {}, found {}",
+                                ctx.structs[sid].name, method, sig.params[0], ttarget.ty
+                            ),
+                            span: *span,
+                        });
+                    }
+                    let mut all_args = Vec::with_capacity(args.len() + 1);
+                    all_args.push(ttarget);
+                    for (arg, expected_ty) in args.iter().zip(sig.params[1..].iter()) {
+                        let targ = check_expr(arg, scopes, ctx, mono)?;
+                        if targ.ty != *expected_ty {
+                            return Err(TypeError {
+                                message: format!(
+                                    "argument type mismatch in '{}.{}': expected {}, found {}",
+                                    ctx.structs[sid].name, method, expected_ty, targ.ty
+                                ),
+                                span: targ.span,
+                            });
+                        }
+                        all_args.push(targ);
+                    }
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::Call {
+                            callee: mangled,
+                            args: all_args,
+                        },
+                        ty: sig.ret,
                         span: *span,
                     })
                 }
@@ -665,12 +1135,48 @@ fn check_expr(
                 }),
             }
         }
+        HirExpr::FieldAccess {
+            target,
+            field,
+            span,
+        } => {
+            let ttarget = check_expr(target, scopes, ctx, mono)?;
+            if let Ty::Struct(sid) = ttarget.ty {
+                let sdef = &ctx.structs[sid];
+                if let Some((fidx, (_, fty))) = sdef
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (fname, _))| fname == field)
+                {
+                    Ok(TypedExpr {
+                        kind: TypedExprKind::FieldAccess {
+                            target: Box::new(ttarget),
+                            struct_id: sid,
+                            field_idx: fidx,
+                        },
+                        ty: fty.clone(),
+                        span: *span,
+                    })
+                } else {
+                    Err(TypeError {
+                        message: format!("struct '{}' has no field '{}'", sdef.name, field),
+                        span: *span,
+                    })
+                }
+            } else {
+                Err(TypeError {
+                    message: format!("cannot access field '{}' on type {}", field, ttarget.ty),
+                    span: *span,
+                })
+            }
+        }
         HirExpr::Unary { op, expr, span } => {
-            let inner = check_expr(expr, scopes, fns)?;
+            let inner = check_expr(expr, scopes, ctx, mono)?;
             let ty = match op {
                 UnaryOp::Neg => {
                     if matches!(inner.ty, Ty::I64 | Ty::F64) {
-                        inner.ty
+                        inner.ty.clone()
                     } else {
                         return Err(TypeError {
                             message: format!("cannot negate type {}", inner.ty),
@@ -699,8 +1205,8 @@ fn check_expr(
             })
         }
         HirExpr::Binary { op, lhs, rhs, span } => {
-            let tlhs = check_expr(lhs, scopes, fns)?;
-            let trhs = check_expr(rhs, scopes, fns)?;
+            let tlhs = check_expr(lhs, scopes, ctx, mono)?;
+            let trhs = check_expr(rhs, scopes, ctx, mono)?;
             if tlhs.ty != trhs.ty {
                 return Err(TypeError {
                     message: format!(
@@ -711,6 +1217,7 @@ fn check_expr(
                 });
             }
             let ty = match op {
+                BinOp::Add if tlhs.ty == Ty::Str => Ty::Str,
                 BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
                     if !matches!(tlhs.ty, Ty::I64 | Ty::F64) {
                         return Err(TypeError {
@@ -718,7 +1225,7 @@ fn check_expr(
                             span: *span,
                         });
                     }
-                    tlhs.ty
+                    tlhs.ty.clone()
                 }
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Ty::Bool,
                 BinOp::And | BinOp::Or => {
@@ -742,7 +1249,108 @@ fn check_expr(
             })
         }
         HirExpr::Call { callee, args, span } => {
-            let sig = fns.get(callee).ok_or_else(|| TypeError {
+            if let Some(&sid) = ctx.struct_ids.get(callee) {
+                let sdef = &ctx.structs[sid];
+                if args.len() != sdef.fields.len() {
+                    return Err(TypeError {
+                        message: format!(
+                            "struct '{}' expects {} fields, got {}",
+                            callee,
+                            sdef.fields.len(),
+                            args.len()
+                        ),
+                        span: *span,
+                    });
+                }
+                let mut targs = Vec::with_capacity(args.len());
+                for (arg, (fname, expected_ty)) in args.iter().zip(sdef.fields.iter()) {
+                    let targ = check_expr(arg, scopes, ctx, mono)?;
+                    if targ.ty != *expected_ty {
+                        return Err(TypeError {
+                            message: format!(
+                                "field '{}' of '{}' expects {}, found {}",
+                                fname, callee, expected_ty, targ.ty
+                            ),
+                            span: targ.span,
+                        });
+                    }
+                    targs.push(targ);
+                }
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::StructInit {
+                        struct_id: sid,
+                        args: targs,
+                    },
+                    ty: Ty::Struct(sid),
+                    span: *span,
+                });
+            }
+
+            if let Some(template) = ctx.generic_fns.get(callee) {
+                if args.len() != template.params.len() {
+                    return Err(TypeError {
+                        message: format!(
+                            "generic function '{}' expects {} args, got {}",
+                            callee,
+                            template.params.len(),
+                            args.len()
+                        ),
+                        span: *span,
+                    });
+                }
+                let mut targs = Vec::with_capacity(args.len());
+                let mut bindings: HashMap<String, Ty> = HashMap::new();
+                for (arg, (_, _, pte, _)) in args.iter().zip(template.params.iter()) {
+                    let targ = check_expr(arg, scopes, ctx, mono)?;
+                    unify_type_expr(
+                        pte,
+                        &targ.ty,
+                        &template.type_params,
+                        &mut bindings,
+                        ctx.struct_ids,
+                        targ.span,
+                    )?;
+                    targs.push(targ);
+                }
+                let mut mangled_parts = Vec::with_capacity(template.type_params.len());
+                for tp in &template.type_params {
+                    let bound_ty = bindings.get(tp).ok_or_else(|| TypeError {
+                        message: format!(
+                            "could not infer type parameter '{}' in call to '{}'",
+                            tp, callee
+                        ),
+                        span: *span,
+                    })?;
+                    mangled_parts.push(mangle_ty(bound_ty));
+                }
+                let mangled = format!("{}__{}", callee, mangled_parts.join("_"));
+                if !mono.instantiated.contains(&mangled) {
+                    let inst_fn = substitute_fn(template, &mangled, &bindings, ctx.structs);
+                    let mut params = Vec::with_capacity(inst_fn.params.len());
+                    for (_, _, te, _) in &inst_fn.params {
+                        params.push(resolve_type(te, ctx.struct_ids)?);
+                    }
+                    let ret = match &inst_fn.ret_type {
+                        Some(te) => resolve_type(te, ctx.struct_ids)?,
+                        None => Ty::Void,
+                    };
+                    mono.fns.insert(mangled.clone(), FnSig { params, ret });
+                    mono.instantiated.insert(mangled.clone());
+                    let typed_inst = check_fn(&inst_fn, ctx, mono)?;
+                    mono.mono_fns.push(typed_inst);
+                }
+                let sig = mono.fns[&mangled].clone();
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::Call {
+                        callee: mangled,
+                        args: targs,
+                    },
+                    ty: sig.ret,
+                    span: *span,
+                });
+            }
+
+            let sig = mono.fns.get(callee).cloned().ok_or_else(|| TypeError {
                 message: format!("undefined function '{}'", callee),
                 span: *span,
             })?;
@@ -758,9 +1366,9 @@ fn check_expr(
                 });
             }
             let mut targs = Vec::with_capacity(args.len());
-            for (arg, &expected_ty) in args.iter().zip(sig.params.iter()) {
-                let targ = check_expr(arg, scopes, fns)?;
-                if targ.ty != expected_ty {
+            for (arg, expected_ty) in args.iter().zip(sig.params.iter()) {
+                let targ = check_expr(arg, scopes, ctx, mono)?;
+                if targ.ty != *expected_ty {
                     return Err(TypeError {
                         message: format!(
                             "argument type mismatch in '{}': expected {}, found {}",
@@ -780,6 +1388,212 @@ fn check_expr(
                 span: *span,
             })
         }
+    }
+}
+
+fn mangle_ty(ty: &Ty) -> String {
+    match ty {
+        Ty::I64 => "int".to_string(),
+        Ty::F64 => "float".to_string(),
+        Ty::Bool => "bool".to_string(),
+        Ty::Str => "str".to_string(),
+        Ty::List(inner) => format!("List_{}", mangle_ty(inner)),
+        Ty::Dict(k, v) => format!("Dict_{}_{}", mangle_ty(k), mangle_ty(v)),
+        Ty::Struct(id) => format!("struct_{}", id),
+        Ty::Void => "void".to_string(),
+    }
+}
+
+fn unify_type_expr(
+    te: &TypeExpr,
+    concrete: &Ty,
+    type_params: &[String],
+    bindings: &mut HashMap<String, Ty>,
+    struct_ids: &HashMap<String, usize>,
+    span: Span,
+) -> Result<(), TypeError> {
+    if te.args.is_empty() && type_params.iter().any(|tp| tp == &te.name) {
+        if let Some(existing) = bindings.get(&te.name) {
+            if existing != concrete {
+                return Err(TypeError {
+                    message: format!(
+                        "type parameter '{}' bound to conflicting types {} and {}",
+                        te.name, existing, concrete
+                    ),
+                    span,
+                });
+            }
+        } else {
+            bindings.insert(te.name.clone(), concrete.clone());
+        }
+        return Ok(());
+    }
+    match (te.name.as_str(), concrete) {
+        ("List", Ty::List(inner)) if te.args.len() == 1 => {
+            unify_type_expr(&te.args[0], inner, type_params, bindings, struct_ids, span)
+        }
+        ("Dict", Ty::Dict(k, v)) if te.args.len() == 2 => {
+            unify_type_expr(&te.args[0], k, type_params, bindings, struct_ids, span)?;
+            unify_type_expr(&te.args[1], v, type_params, bindings, struct_ids, span)
+        }
+        _ => {
+            let expected = resolve_type(te, struct_ids)?;
+            if &expected != concrete {
+                return Err(TypeError {
+                    message: format!("argument type mismatch: expected {}, found {}", expected, concrete),
+                    span,
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn ty_to_type_expr(ty: &Ty, structs: &[TypedStruct], span: Span) -> TypeExpr {
+    match ty {
+        Ty::I64 => TypeExpr {
+            name: "int".to_string(),
+            args: vec![],
+            span,
+        },
+        Ty::F64 => TypeExpr {
+            name: "float".to_string(),
+            args: vec![],
+            span,
+        },
+        Ty::Bool => TypeExpr {
+            name: "bool".to_string(),
+            args: vec![],
+            span,
+        },
+        Ty::Str => TypeExpr {
+            name: "str".to_string(),
+            args: vec![],
+            span,
+        },
+        Ty::List(inner) => TypeExpr {
+            name: "List".to_string(),
+            args: vec![ty_to_type_expr(inner, structs, span)],
+            span,
+        },
+        Ty::Dict(k, v) => TypeExpr {
+            name: "Dict".to_string(),
+            args: vec![
+                ty_to_type_expr(k, structs, span),
+                ty_to_type_expr(v, structs, span),
+            ],
+            span,
+        },
+        Ty::Struct(id) => TypeExpr {
+            name: structs[*id].name.clone(),
+            args: vec![],
+            span,
+        },
+        Ty::Void => TypeExpr {
+            name: "void".to_string(),
+            args: vec![],
+            span,
+        },
+    }
+}
+
+fn substitute_type_expr(
+    te: &TypeExpr,
+    bindings: &HashMap<String, Ty>,
+    structs: &[TypedStruct],
+) -> TypeExpr {
+    if te.args.is_empty() {
+        if let Some(ty) = bindings.get(&te.name) {
+            return ty_to_type_expr(ty, structs, te.span);
+        }
+    }
+    TypeExpr {
+        name: te.name.clone(),
+        args: te
+            .args
+            .iter()
+            .map(|a| substitute_type_expr(a, bindings, structs))
+            .collect(),
+        span: te.span,
+    }
+}
+
+fn substitute_stmt(
+    stmt: &HirStmt,
+    bindings: &HashMap<String, Ty>,
+    structs: &[TypedStruct],
+) -> HirStmt {
+    match stmt {
+        HirStmt::Let {
+            name,
+            mutable,
+            ty,
+            value,
+            span,
+        } => HirStmt::Let {
+            name: name.clone(),
+            mutable: *mutable,
+            ty: ty
+                .as_ref()
+                .map(|t| substitute_type_expr(t, bindings, structs)),
+            value: value.clone(),
+            span: *span,
+        },
+        HirStmt::If {
+            cond,
+            then_body,
+            else_body,
+            span,
+        } => HirStmt::If {
+            cond: cond.clone(),
+            then_body: then_body
+                .iter()
+                .map(|s| substitute_stmt(s, bindings, structs))
+                .collect(),
+            else_body: else_body
+                .iter()
+                .map(|s| substitute_stmt(s, bindings, structs))
+                .collect(),
+            span: *span,
+        },
+        HirStmt::While { cond, body, span } => HirStmt::While {
+            cond: cond.clone(),
+            body: body
+                .iter()
+                .map(|s| substitute_stmt(s, bindings, structs))
+                .collect(),
+            span: *span,
+        },
+        other => other.clone(),
+    }
+}
+
+fn substitute_fn(
+    template: &HirFn,
+    mangled_name: &str,
+    bindings: &HashMap<String, Ty>,
+    structs: &[TypedStruct],
+) -> HirFn {
+    HirFn {
+        exported: false,
+        name: mangled_name.to_string(),
+        type_params: vec![],
+        params: template
+            .params
+            .iter()
+            .map(|(n, o, te, s)| (n.clone(), *o, substitute_type_expr(te, bindings, structs), *s))
+            .collect(),
+        ret_type: template
+            .ret_type
+            .as_ref()
+            .map(|te| substitute_type_expr(te, bindings, structs)),
+        contracts: template.contracts.clone(),
+        body: template
+            .body
+            .iter()
+            .map(|s| substitute_stmt(s, bindings, structs))
+            .collect(),
+        span: template.span,
     }
 }
 
@@ -835,6 +1649,33 @@ def main() -> int:
     }
 
     #[test]
+    fn test_dict_str_int() {
+        let src = "\
+def main() -> int:
+    let d: Dict[str, int] = dict_new()
+    d.set(\"apples\", 10)
+    if d.has(\"apples\"):
+        return d.get(\"apples\") + d.len()
+    return 0
+";
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn test_struct_init_and_field_access() {
+        let src = "\
+struct Point:
+    x: int
+    y: int
+
+def main() -> int:
+    let p = Point(10, 20)
+    return p.x + p.y
+";
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
     fn test_immutable_assign_error() {
         let src = "\
 def bad() -> int:
@@ -865,5 +1706,79 @@ def bad() -> int:
 ";
         let err = check_src(src).unwrap_err();
         assert!(err.message.contains("undefined function"));
+    }
+
+    #[test]
+    fn test_break_continue_outside_loop_error() {
+        let src = "\
+def bad() -> int:
+    break
+    return 0
+";
+        let err = check_src(src).unwrap_err();
+        assert!(err.message.contains("outside of a loop"));
+    }
+
+    #[test]
+    fn test_impl_method_field_index_assign_and_str() {
+        let src = "\
+struct Counter:
+    val: int
+
+impl Counter:
+    def add(self: mut ref Counter, n: int):
+        self.val += n
+
+def main() -> int:
+    let mut c = Counter(10)
+    c.add(5)
+    c.val = 20
+    let arr = [1, 2]
+    arr[0] = 99
+    let s = \"hello\" + \" world\"
+    return c.val + arr[0] + s.len()
+";
+        assert!(check_src(src).is_ok());
+    }
+
+    #[test]
+    fn test_generic_list_dict_and_fn_monomorphization() {
+        let src = "\
+struct Point:
+    x: int
+    y: int
+
+def first[T](arr: ref List[T]) -> T:
+    return arr[0]
+
+def main() -> int:
+    let pts = [Point(1, 2), Point(3, 4)]
+    let p = first(pts)
+    let nums = [10, 20]
+    let n = first(nums)
+    let d: Dict[str, Point] = dict_new()
+    d.set(\"origin\", Point(0, 0))
+    return p.x + n + d.get(\"origin\").y
+";
+        let typed = check_src(src).unwrap();
+        assert!(typed.functions.iter().any(|f| f.name == "first__struct_0"));
+        assert!(typed.functions.iter().any(|f| f.name == "first__int"));
+    }
+
+    #[test]
+    fn test_extern_fn_and_std_builtins() {
+        let src = "\
+extern def puts(s: str) -> int
+
+def main() -> int:
+    let _t = time_now_ms()
+    let _ok = fs_write(\"tmp.txt\", \"hi\")
+    let _s = fs_read(\"tmp.txt\")
+    let _e = env_get(\"PATH\")
+    return puts(\"hello\")
+";
+        let typed = check_src(src).unwrap();
+        assert_eq!(typed.externals.len(), 1);
+        assert_eq!(typed.externals[0].name, "puts");
     }
 }

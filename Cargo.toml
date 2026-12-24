@@ -5,9 +5,11 @@ members = [
     "crates/mayon-parser",
     "crates/mayon-hir",
     "crates/mayon-typeck",
+    "crates/mayon-mir",
     "crates/mayon-borrowck",
     "crates/mayon-verify",
     "crates/mayon-codegen-cranelift",
+    "crates/mayon-rt",
     "crates/mayon-migrate",
     "crates/mayon-driver",
 ]

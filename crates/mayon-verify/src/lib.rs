@@ -6,8 +6,8 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use mayon_lexer::Span;
-use mayon_parser::{BinOp, UnaryOp};
-use mayon_typeck::{TypedContract, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt};
+use mayon_parser::{BinOp, Ownership, UnaryOp};
+use mayon_typeck::{Ty, TypedContract, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyError {
@@ -47,13 +47,241 @@ impl ProofCache {
     }
 }
 
+fn hash_ty<H: Hasher>(ty: &Ty, h: &mut H) {
+    match ty {
+        Ty::I64 => 0u8.hash(h),
+        Ty::F64 => 1u8.hash(h),
+        Ty::Bool => 2u8.hash(h),
+        Ty::Str => 3u8.hash(h),
+        Ty::List(inner) => {
+            4u8.hash(h);
+            hash_ty(inner, h);
+        }
+        Ty::Dict(k, v) => {
+            5u8.hash(h);
+            hash_ty(k, h);
+            hash_ty(v, h);
+        }
+        Ty::Struct(id) => {
+            6u8.hash(h);
+            id.hash(h);
+        }
+        Ty::Void => 7u8.hash(h),
+    }
+}
+
+fn hash_ownership<H: Hasher>(own: Ownership, h: &mut H) {
+    match own {
+        Ownership::Default => 0u8.hash(h),
+        Ownership::Own => 1u8.hash(h),
+        Ownership::Ref => 2u8.hash(h),
+        Ownership::MutRef => 3u8.hash(h),
+    }
+}
+
+fn hash_binop<H: Hasher>(op: BinOp, h: &mut H) {
+    (op as u8).hash(h);
+}
+
+fn hash_unaryop<H: Hasher>(op: UnaryOp, h: &mut H) {
+    (op as u8).hash(h);
+}
+
+fn hash_expr<H: Hasher>(expr: &TypedExpr, h: &mut H) {
+    hash_ty(&expr.ty, h);
+    match &expr.kind {
+        TypedExprKind::Int(v) => {
+            0u8.hash(h);
+            v.hash(h);
+        }
+        TypedExprKind::Float(v) => {
+            1u8.hash(h);
+            v.to_bits().hash(h);
+        }
+        TypedExprKind::Bool(v) => {
+            2u8.hash(h);
+            v.hash(h);
+        }
+        TypedExprKind::Str(s) => {
+            3u8.hash(h);
+            s.hash(h);
+        }
+        TypedExprKind::Var(v) => {
+            4u8.hash(h);
+            v.hash(h);
+        }
+        TypedExprKind::ListLit(elems) => {
+            5u8.hash(h);
+            elems.len().hash(h);
+            for e in elems {
+                hash_expr(e, h);
+            }
+        }
+        TypedExprKind::Index { target, index, .. } => {
+            6u8.hash(h);
+            hash_expr(target, h);
+            hash_expr(index, h);
+        }
+        TypedExprKind::MethodCall {
+            target,
+            method,
+            args,
+        } => {
+            7u8.hash(h);
+            hash_expr(target, h);
+            method.hash(h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+        TypedExprKind::StructInit { struct_id, args } => {
+            8u8.hash(h);
+            struct_id.hash(h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+        TypedExprKind::FieldAccess {
+            target,
+            struct_id,
+            field_idx,
+        } => {
+            9u8.hash(h);
+            hash_expr(target, h);
+            struct_id.hash(h);
+            field_idx.hash(h);
+        }
+        TypedExprKind::Unary { op, expr } => {
+            10u8.hash(h);
+            hash_unaryop(*op, h);
+            hash_expr(expr, h);
+        }
+        TypedExprKind::Binary { op, lhs, rhs } => {
+            11u8.hash(h);
+            hash_binop(*op, h);
+            hash_expr(lhs, h);
+            hash_expr(rhs, h);
+        }
+        TypedExprKind::Call { callee, args } => {
+            12u8.hash(h);
+            callee.hash(h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+    }
+}
+
+fn hash_stmt<H: Hasher>(stmt: &TypedStmt, h: &mut H) {
+    match stmt {
+        TypedStmt::Let {
+            name, ty, value, ..
+        } => {
+            0u8.hash(h);
+            name.hash(h);
+            hash_ty(ty, h);
+            hash_expr(value, h);
+        }
+        TypedStmt::Assign { target, value, .. } => {
+            1u8.hash(h);
+            target.hash(h);
+            hash_expr(value, h);
+        }
+        TypedStmt::Return { value, .. } => {
+            2u8.hash(h);
+            value.is_some().hash(h);
+            if let Some(v) = value {
+                hash_expr(v, h);
+            }
+        }
+        TypedStmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            3u8.hash(h);
+            hash_expr(cond, h);
+            then_body.len().hash(h);
+            for s in then_body {
+                hash_stmt(s, h);
+            }
+            else_body.len().hash(h);
+            for s in else_body {
+                hash_stmt(s, h);
+            }
+        }
+        TypedStmt::While { cond, body, .. } => {
+            4u8.hash(h);
+            hash_expr(cond, h);
+            body.len().hash(h);
+            for s in body {
+                hash_stmt(s, h);
+            }
+        }
+        TypedStmt::ExprStmt { expr, .. } => {
+            5u8.hash(h);
+            hash_expr(expr, h);
+        }
+        TypedStmt::FieldAssign {
+            target,
+            struct_id,
+            field_idx,
+            value,
+            ..
+        } => {
+            6u8.hash(h);
+            hash_expr(target, h);
+            struct_id.hash(h);
+            field_idx.hash(h);
+            hash_expr(value, h);
+        }
+        TypedStmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            7u8.hash(h);
+            hash_expr(target, h);
+            hash_expr(index, h);
+            hash_expr(value, h);
+        }
+        TypedStmt::Break(_) => 8u8.hash(h),
+        TypedStmt::Continue(_) => 9u8.hash(h),
+    }
+}
+
 fn fn_hash(f: &TypedFn) -> u64 {
     let mut h = DefaultHasher::new();
     f.name.hash(&mut h);
-    f.contracts.len().hash(&mut h);
-    f.body.len().hash(&mut h);
-    for (pname, _, _) in &f.params {
+    f.exported.hash(&mut h);
+    hash_ty(&f.ret_type, &mut h);
+    f.params.len().hash(&mut h);
+    for (pname, pown, pty) in &f.params {
         pname.hash(&mut h);
+        hash_ownership(*pown, &mut h);
+        hash_ty(pty, &mut h);
+    }
+    f.contracts.len().hash(&mut h);
+    for c in &f.contracts {
+        match c {
+            TypedContract::Requires(e, _) => {
+                0u8.hash(&mut h);
+                hash_expr(e, &mut h);
+            }
+            TypedContract::Ensures(e, _) => {
+                1u8.hash(&mut h);
+                hash_expr(e, &mut h);
+            }
+        }
+    }
+    f.body.len().hash(&mut h);
+    for s in &f.body {
+        hash_stmt(s, &mut h);
     }
     h.finish()
 }
@@ -105,6 +333,8 @@ pub fn verify_and_optimize(
         }
         non_neg_vars.clear();
         verify_stmts(
+            &f.name,
+            &f.contracts,
             &mut f.body,
             &fn_contracts,
             &mut non_neg_vars,
@@ -116,7 +346,125 @@ pub fn verify_and_optimize(
     Ok(report)
 }
 
+fn is_non_neg_increment(value: &TypedExpr, var_name: &str) -> bool {
+    if let TypedExprKind::Binary {
+        op: BinOp::Add,
+        lhs,
+        rhs,
+    } = &value.kind
+    {
+        let (var_side, const_side) = match (&lhs.kind, &rhs.kind) {
+            (TypedExprKind::Var(v), _) if v == var_name => (true, rhs.as_ref()),
+            (_, TypedExprKind::Var(v)) if v == var_name => (true, lhs.as_ref()),
+            _ => (false, rhs.as_ref()),
+        };
+        if var_side {
+            if let Some(k) = eval_const_int(const_side) {
+                return k >= 0;
+            }
+        }
+    }
+    false
+}
+
+fn is_safe_bounded_loop(body: &[TypedStmt], idx_var: &str, list_var: &str) -> bool {
+    body.iter()
+        .all(|stmt| stmt_safe_for_bounds(stmt, idx_var, list_var))
+}
+
+fn stmt_safe_for_bounds(stmt: &TypedStmt, idx_var: &str, list_var: &str) -> bool {
+    match stmt {
+        TypedStmt::Let { value, .. } => expr_safe_for_bounds(value, list_var),
+        TypedStmt::Assign { target, value, .. } => {
+            if target == list_var {
+                return false;
+            }
+            if target == idx_var && !is_non_neg_increment(value, idx_var) {
+                return false;
+            }
+            expr_safe_for_bounds(value, list_var)
+        }
+        TypedStmt::Return { value, .. } => value
+            .as_ref()
+            .is_none_or(|v| expr_safe_for_bounds(v, list_var)),
+        TypedStmt::If {
+            cond,
+            then_body,
+            else_body,
+            ..
+        } => {
+            expr_safe_for_bounds(cond, list_var)
+                && is_safe_bounded_loop(then_body, idx_var, list_var)
+                && is_safe_bounded_loop(else_body, idx_var, list_var)
+        }
+        TypedStmt::While { cond, body, .. } => {
+            expr_safe_for_bounds(cond, list_var) && is_safe_bounded_loop(body, idx_var, list_var)
+        }
+        TypedStmt::ExprStmt { expr, .. } => expr_safe_for_bounds(expr, list_var),
+        TypedStmt::FieldAssign { target, value, .. } => {
+            expr_safe_for_bounds(target, list_var) && expr_safe_for_bounds(value, list_var)
+        }
+        TypedStmt::IndexAssign {
+            target,
+            index,
+            value,
+            ..
+        } => {
+            expr_safe_for_bounds(target, list_var)
+                && expr_safe_for_bounds(index, list_var)
+                && expr_safe_for_bounds(value, list_var)
+        }
+        TypedStmt::Break(_) | TypedStmt::Continue(_) => true,
+    }
+}
+
+fn expr_safe_for_bounds(expr: &TypedExpr, list_var: &str) -> bool {
+    match &expr.kind {
+        TypedExprKind::ListLit(elems) => elems.iter().all(|e| expr_safe_for_bounds(e, list_var)),
+        TypedExprKind::Index { target, index, .. } => {
+            expr_safe_for_bounds(target, list_var) && expr_safe_for_bounds(index, list_var)
+        }
+        TypedExprKind::MethodCall {
+            target,
+            method,
+            args,
+        } => {
+            if let TypedExprKind::Var(tname) = &target.kind {
+                if tname == list_var && method != "len" && method != "push" {
+                    return false;
+                }
+            }
+            expr_safe_for_bounds(target, list_var)
+                && args.iter().all(|a| expr_safe_for_bounds(a, list_var))
+        }
+        TypedExprKind::StructInit { args, .. } => {
+            args.iter().all(|a| expr_safe_for_bounds(a, list_var))
+        }
+        TypedExprKind::FieldAccess { target, .. } => expr_safe_for_bounds(target, list_var),
+        TypedExprKind::Unary { expr: inner, .. } => expr_safe_for_bounds(inner, list_var),
+        TypedExprKind::Binary { lhs, rhs, .. } => {
+            expr_safe_for_bounds(lhs, list_var) && expr_safe_for_bounds(rhs, list_var)
+        }
+        TypedExprKind::Call { args, .. } => {
+            for a in args {
+                if let TypedExprKind::Var(v) = &a.kind {
+                    if v == list_var {
+                        return false;
+                    }
+                }
+                if !expr_safe_for_bounds(a, list_var) {
+                    return false;
+                }
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
 fn verify_stmts(
+    fn_name: &str,
+    fn_contracts_self: &[TypedContract],
     stmts: &mut [TypedStmt],
     fns: &HashMap<String, ContractTarget>,
     non_neg_vars: &mut HashMap<String, bool>,
@@ -135,12 +483,38 @@ fn verify_stmts(
             }
             TypedStmt::Assign { target, value, .. } => {
                 verify_expr(value, fns, bounded_loop, report)?;
-                if eval_const_int(value).is_some_and(|v| v >= 0) {
+                if eval_const_int(value).is_some_and(|v| v >= 0)
+                    || (non_neg_vars.get(target).copied() == Some(true)
+                        && is_non_neg_increment(value, target))
+                {
                     non_neg_vars.insert(target.clone(), true);
+                } else {
+                    non_neg_vars.insert(target.clone(), false);
                 }
             }
-            TypedStmt::Return { value: Some(v), .. } => {
+            TypedStmt::Return { value: Some(v), span } => {
                 verify_expr(v, fns, bounded_loop, report)?;
+                if let Some(ret_val) = eval_const_int(v) {
+                    let mut env = HashMap::new();
+                    env.insert("result".to_string(), ret_val);
+                    for c in fn_contracts_self {
+                        if let TypedContract::Ensures(ens_expr, _) = c {
+                            report.checked_calls += 1;
+                            if let Some(ok) = eval_const_bool(ens_expr, &env) {
+                                if !ok {
+                                    return Err(VerifyError {
+                                        message: format!(
+                                            "post-condition violated in '{}'",
+                                            fn_name
+                                        ),
+                                        span: *span,
+                                    });
+                                }
+                                report.proved += 1;
+                            }
+                        }
+                    }
+                }
             }
             TypedStmt::Return { value: None, .. } => {}
             TypedStmt::If {
@@ -150,8 +524,24 @@ fn verify_stmts(
                 ..
             } => {
                 verify_expr(cond, fns, bounded_loop, report)?;
-                verify_stmts(then_body, fns, non_neg_vars, bounded_loop, report)?;
-                verify_stmts(else_body, fns, non_neg_vars, bounded_loop, report)?;
+                verify_stmts(
+                    fn_name,
+                    fn_contracts_self,
+                    then_body,
+                    fns,
+                    non_neg_vars,
+                    bounded_loop,
+                    report,
+                )?;
+                verify_stmts(
+                    fn_name,
+                    fn_contracts_self,
+                    else_body,
+                    fns,
+                    non_neg_vars,
+                    bounded_loop,
+                    report,
+                )?;
             }
             TypedStmt::While { cond, body, .. } => {
                 verify_expr(cond, fns, bounded_loop, report)?;
@@ -159,14 +549,57 @@ fn verify_stmts(
                 if let Some((idx_var, list_var)) = detected {
                     let iv = idx_var.to_string();
                     let lv = list_var.to_string();
-                    verify_stmts(body, fns, non_neg_vars, Some((&iv, &lv)), report)?;
+                    if is_safe_bounded_loop(body, &iv, &lv) {
+                        verify_stmts(
+                            fn_name,
+                            fn_contracts_self,
+                            body,
+                            fns,
+                            non_neg_vars,
+                            Some((&iv, &lv)),
+                            report,
+                        )?;
+                    } else {
+                        verify_stmts(
+                            fn_name,
+                            fn_contracts_self,
+                            body,
+                            fns,
+                            non_neg_vars,
+                            bounded_loop,
+                            report,
+                        )?;
+                    }
                 } else {
-                    verify_stmts(body, fns, non_neg_vars, bounded_loop, report)?;
+                    verify_stmts(
+                        fn_name,
+                        fn_contracts_self,
+                        body,
+                        fns,
+                        non_neg_vars,
+                        bounded_loop,
+                        report,
+                    )?;
                 }
             }
             TypedStmt::ExprStmt { expr, .. } => {
                 verify_expr(expr, fns, bounded_loop, report)?;
             }
+            TypedStmt::FieldAssign { target, value, .. } => {
+                verify_expr(target, fns, bounded_loop, report)?;
+                verify_expr(value, fns, bounded_loop, report)?;
+            }
+            TypedStmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => {
+                verify_expr(target, fns, bounded_loop, report)?;
+                verify_expr(index, fns, bounded_loop, report)?;
+                verify_expr(value, fns, bounded_loop, report)?;
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
         }
     }
     Ok(())
@@ -242,6 +675,15 @@ fn verify_expr(
                 verify_expr(a, fns, bounded_loop, report)?;
             }
             Ok(())
+        }
+        TypedExprKind::StructInit { args, .. } => {
+            for a in args {
+                verify_expr(a, fns, bounded_loop, report)?;
+            }
+            Ok(())
+        }
+        TypedExprKind::FieldAccess { target, .. } => {
+            verify_expr(target, fns, bounded_loop, report)
         }
         TypedExprKind::Unary { expr: inner, .. } => verify_expr(inner, fns, bounded_loop, report),
         TypedExprKind::Binary { lhs, rhs, .. } => {
@@ -419,5 +861,62 @@ def sum_list(arr: ref List[int]) -> int:
         let mut cache = ProofCache::new();
         let rep = verify_src(src, &mut cache).unwrap();
         assert_eq!(rep.bounds_eliminated, 1);
+    }
+
+    #[test]
+    fn test_ensures_proved_and_violated() {
+        let good_src = "\
+def always_pos() -> int:
+    ensures result > 0
+    return 42
+";
+        let mut cache = ProofCache::new();
+        let rep = verify_src(good_src, &mut cache).unwrap();
+        assert_eq!(rep.proved, 1);
+
+        let bad_src = "\
+def always_pos() -> int:
+    ensures result > 0
+    return -5
+";
+        let err = verify_src(bad_src, &mut cache).unwrap_err();
+        assert!(err.message.contains("post-condition violated"));
+    }
+
+    #[test]
+    fn test_proof_cache_detects_body_change() {
+        let src1 = "\
+def f() -> int:
+    return 1
+";
+        let src2 = "\
+def f() -> int:
+    return 2
+";
+        let mut cache = ProofCache::new();
+        let rep1 = verify_src(src1, &mut cache).unwrap();
+        assert_eq!(rep1.cache_hits, 0);
+
+        let rep2 = verify_src(src2, &mut cache).unwrap();
+        assert_eq!(rep2.cache_hits, 0);
+
+        let rep3 = verify_src(src2, &mut cache).unwrap();
+        assert_eq!(rep3.cache_hits, 1);
+    }
+
+    #[test]
+    fn test_bounds_check_not_eliminated_when_index_decremented() {
+        let src = "\
+def unsafe_loop(arr: ref List[int]) -> int:
+    let mut i = 0
+    let mut total = 0
+    while i < arr.len():
+        i -= 1
+        total += arr[i]
+    return total
+";
+        let mut cache = ProofCache::new();
+        let rep = verify_src(src, &mut cache).unwrap();
+        assert_eq!(rep.bounds_eliminated, 0);
     }
 }

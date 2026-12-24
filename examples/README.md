@@ -12,9 +12,10 @@ cargo run -p mayon-driver -- run examples/<file>.myn
 | [03_loops.myn](file:///x:/BalaDev/pycompiler/examples/03_loops.myn) | `for ..`, `while`, `+=`/`-=`, bounds-check elimination | `mayon run examples/03_loops.myn` | Runs natively |
 | [04_functions.myn](file:///x:/BalaDev/pycompiler/examples/04_functions.myn) | Functions, parameters, recursion | `mayon run examples/04_functions.myn` | Runs natively |
 | [05_ownership.myn](file:///x:/BalaDev/pycompiler/examples/05_ownership.myn) | `own`, `ref`, `mut ref` borrowing | `mayon run examples/05_ownership.myn` | Runs natively |
-| [06_contracts.myn](file:///x:/BalaDev/pycompiler/examples/06_contracts.myn) | `requires` / `ensures` formal contracts | `mayon run examples/06_contracts.myn` | Runs natively |
-| [07_custom_types_struct.myn](file:///x:/BalaDev/pycompiler/examples/07_custom_types_struct.myn) | Custom `struct` definitions | `mayon run examples/07_custom_types_struct.myn` | `struct` parses; field codegen planned |
+| [06_contracts.myn](file:///x:/BalaDev/pycompiler/examples/06_contracts.myn) | `requires` / `ensures` compile-time contracts | `mayon run examples/06_contracts.myn` | Runs natively |
+| [07_custom_types_struct.myn](file:///x:/BalaDev/pycompiler/examples/07_custom_types_struct.myn) | Custom `struct` instantiation & field access | `mayon run examples/07_custom_types_struct.myn` | Runs natively |
 | [08_opaque_export.myn](file:///x:/BalaDev/pycompiler/examples/08_opaque_export.myn) | `export def` + `.myni`/`.mylib` opaque build | `mayon build-lib examples/08_opaque_export.myn target/pkg` | Emits `.myni` + `.mylib` |
+| [09_dict.myn](file:///x:/BalaDev/pycompiler/examples/09_dict.myn) | `Dict[str, int]` (`dict_new`, `.set`, `.get`, `.has`) | `mayon run examples/09_dict.myn` | Runs natively |
 
 ## Features Not Yet in Codegen
 - **Class Inheritance:** Mayon intentionally uses `struct` composition + `interface`/`impl` (like Rust/Go) rather than class inheritance; `interface`/`impl` is designed in [01-language-spec.md](file:///x:/BalaDev/pycompiler/docs/01-language-spec.md) and not yet implemented in the parser/codegen.
