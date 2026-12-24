@@ -109,11 +109,7 @@ pub fn migrate_python(py_src: &str) -> MigrationResult {
 
     let mayon_code = out_lines.join("\n") + "\n";
     let total = static_fns + dyn_fns;
-    let pct = if total == 0 {
-        100
-    } else {
-        (static_fns * 100) / total
-    };
+    let pct = (static_fns * 100).checked_div(total).unwrap_or(100);
 
     let mut report_md = String::new();
     report_md.push_str("# Mayon Migration Report\n\n");

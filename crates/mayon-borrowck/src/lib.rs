@@ -1,15 +1,12 @@
-//! Ownership and borrow checker for Mayon (Phase 2).
+//! Ownership and borrow checker for Mayon (Phase 4: MIR CFG dataflow).
 //!
-//! Tracks `Owned`, `Moved`, `SharedBorrow`, and `MutBorrow` states,
-//! enforces no mutable aliasing, and supports `Strict` vs `Ergonomic`
-//! (automatic `Rc[T]` fallback with compiler warning) modes.
+//! Lowers `TypedProgram` to `mayon_mir` CFG and runs fixed-point forward
+//! dataflow analysis for move tracking and per-call aliasing checks.
 
-use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use mayon_lexer::Span;
-use mayon_parser::Ownership;
-use mayon_typeck::{Ty, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt};
+use mayon_typeck::TypedProgram;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BorrowMode {
@@ -51,222 +48,18 @@ impl fmt::Display for BorrowWarning {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum VarState {
-    Owned,
-    Moved,
-}
-
-fn is_copy(ty: Ty) -> bool {
-    matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Void)
-}
-
-/// Checks ownership and borrowing rules across all functions in `prog`.
+/// Checks ownership and borrowing rules across all functions in `prog` via MIR CFG dataflow.
 pub fn check_borrows(
     prog: &TypedProgram,
     mode: BorrowMode,
 ) -> Result<Vec<BorrowWarning>, BorrowError> {
-    let mut fn_params: HashMap<String, Vec<Ownership>> = HashMap::new();
-    for f in &prog.functions {
-        fn_params.insert(
-            f.name.clone(),
-            f.params.iter().map(|(_, own, _)| *own).collect(),
-        );
-    }
-
-    let mut warnings = Vec::new();
-    for f in &prog.functions {
-        check_fn(f, &fn_params, mode, &mut warnings)?;
-    }
-    Ok(warnings)
-}
-
-fn check_fn(
-    f: &TypedFn,
-    fn_params: &HashMap<String, Vec<Ownership>>,
-    mode: BorrowMode,
-    warnings: &mut Vec<BorrowWarning>,
-) -> Result<(), BorrowError> {
-    let mut states: HashMap<String, (VarState, Ty)> = HashMap::new();
-    for (pname, _, pty) in &f.params {
-        states.insert(pname.clone(), (VarState::Owned, *pty));
-    }
-    check_stmts(&f.body, &mut states, fn_params, mode, warnings)
-}
-
-fn check_stmts(
-    stmts: &[TypedStmt],
-    states: &mut HashMap<String, (VarState, Ty)>,
-    fn_params: &HashMap<String, Vec<Ownership>>,
-    mode: BorrowMode,
-    warnings: &mut Vec<BorrowWarning>,
-) -> Result<(), BorrowError> {
-    for stmt in stmts {
-        match stmt {
-            TypedStmt::Let {
-                name, ty, value, ..
-            } => {
-                check_expr(value, Ownership::Own, states, fn_params, mode, warnings)?;
-                states.insert(name.clone(), (VarState::Owned, *ty));
-            }
-            TypedStmt::Assign { target, value, .. } => {
-                check_expr(value, Ownership::Own, states, fn_params, mode, warnings)?;
-                if let Some(entry) = states.get_mut(target) {
-                    entry.0 = VarState::Owned;
-                }
-            }
-            TypedStmt::Return { value, .. } => {
-                if let Some(v) = value {
-                    check_expr(v, Ownership::Own, states, fn_params, mode, warnings)?;
-                }
-            }
-            TypedStmt::If {
-                cond,
-                then_body,
-                else_body,
-                ..
-            } => {
-                check_expr(cond, Ownership::Ref, states, fn_params, mode, warnings)?;
-                let mut then_states = states.clone();
-                check_stmts(then_body, &mut then_states, fn_params, mode, warnings)?;
-                let mut else_states = states.clone();
-                check_stmts(else_body, &mut else_states, fn_params, mode, warnings)?;
-                for (k, v) in states.iter_mut() {
-                    if then_states.get(k).is_some_and(|s| s.0 == VarState::Moved)
-                        || else_states.get(k).is_some_and(|s| s.0 == VarState::Moved)
-                    {
-                        v.0 = VarState::Moved;
-                    }
-                }
-            }
-            TypedStmt::While { cond, body, .. } => {
-                check_expr(cond, Ownership::Ref, states, fn_params, mode, warnings)?;
-                check_stmts(body, states, fn_params, mode, warnings)?;
-            }
-            TypedStmt::ExprStmt { expr, .. } => {
-                check_expr(expr, Ownership::Ref, states, fn_params, mode, warnings)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn check_expr(
-    expr: &TypedExpr,
-    usage: Ownership,
-    states: &mut HashMap<String, (VarState, Ty)>,
-    fn_params: &HashMap<String, Vec<Ownership>>,
-    mode: BorrowMode,
-    warnings: &mut Vec<BorrowWarning>,
-) -> Result<(), BorrowError> {
-    match &expr.kind {
-        TypedExprKind::Int(_)
-        | TypedExprKind::Float(_)
-        | TypedExprKind::Bool(_)
-        | TypedExprKind::Str(_) => Ok(()),
-        TypedExprKind::ListLit(elems) => {
-            for e in elems {
-                check_expr(e, Ownership::Own, states, fn_params, mode, warnings)?;
-            }
-            Ok(())
-        }
-        TypedExprKind::Index { target, index, .. } => {
-            check_expr(target, Ownership::Ref, states, fn_params, mode, warnings)?;
-            check_expr(index, Ownership::Ref, states, fn_params, mode, warnings)
-        }
-        TypedExprKind::MethodCall {
-            target,
-            method,
-            args,
-        } => {
-            let target_own = if method == "push" {
-                Ownership::MutRef
-            } else {
-                Ownership::Ref
-            };
-            check_expr(target, target_own, states, fn_params, mode, warnings)?;
-            for a in args {
-                check_expr(a, Ownership::Own, states, fn_params, mode, warnings)?;
-            }
-            Ok(())
-        }
-        TypedExprKind::Var(name) => {
-            if let Some((state, ty)) = states.get_mut(name) {
-                if *state == VarState::Moved {
-                    match mode {
-                        BorrowMode::Strict => {
-                            return Err(BorrowError {
-                                message: format!("use of moved value '{}'", name),
-                                span: expr.span,
-                            });
-                        }
-                        BorrowMode::Ergonomic => {
-                            warnings.push(BorrowWarning {
-                                message: format!(
-                                    "auto-wrapped '{}' in Rc[{}] for shared ownership",
-                                    name, ty
-                                ),
-                                span: expr.span,
-                            });
-                            return Ok(());
-                        }
-                    }
-                }
-                if matches!(usage, Ownership::Own) && !is_copy(*ty) {
-                    *state = VarState::Moved;
-                }
-            }
-            Ok(())
-        }
-        TypedExprKind::Unary { expr: inner, .. } => {
-            check_expr(inner, Ownership::Ref, states, fn_params, mode, warnings)
-        }
-        TypedExprKind::Binary { lhs, rhs, .. } => {
-            check_expr(lhs, Ownership::Ref, states, fn_params, mode, warnings)?;
-            check_expr(rhs, Ownership::Ref, states, fn_params, mode, warnings)
-        }
-        TypedExprKind::Call { callee, args } => {
-            let param_owns = fn_params.get(callee);
-            let mut mut_borrowed: HashSet<String> = HashSet::new();
-            let mut any_borrowed: HashSet<String> = HashSet::new();
-
-            for (idx, arg) in args.iter().enumerate() {
-                let p_own = param_owns
-                    .and_then(|v| v.get(idx).copied())
-                    .unwrap_or(Ownership::Default);
-
-                if let TypedExprKind::Var(vname) = &arg.kind {
-                    if matches!(p_own, Ownership::MutRef) {
-                        if any_borrowed.contains(vname) || mut_borrowed.contains(vname) {
-                            return Err(BorrowError {
-                                message: format!(
-                                    "cannot borrow '{}' as mutable more than once at a time",
-                                    vname
-                                ),
-                                span: arg.span,
-                            });
-                        }
-                        mut_borrowed.insert(vname.clone());
-                    } else if matches!(p_own, Ownership::Ref) && mut_borrowed.contains(vname) {
-                        return Err(BorrowError {
-                            message: format!(
-                                "cannot borrow '{}' as immutable because it is also borrowed as mutable",
-                                vname
-                            ),
-                            span: arg.span,
-                        });
-                    }
-                    any_borrowed.insert(vname.clone());
-                }
-
-                let effective_use = match p_own {
-                    Ownership::Default => Ownership::Own,
-                    other => other,
-                };
-                check_expr(arg, effective_use, states, fn_params, mode, warnings)?;
-            }
-            Ok(())
-        }
+    let mir = mayon_mir::lower_to_mir(prog);
+    match mayon_mir::check_mir_borrows(&mir, mode == BorrowMode::Strict) {
+        Ok(warns) => Ok(warns
+            .into_iter()
+            .map(|(message, span)| BorrowWarning { message, span })
+            .collect()),
+        Err((message, span)) => Err(BorrowError { message, span }),
     }
 }
 
@@ -332,5 +125,23 @@ def main() -> int:
 ";
         let err = run_borrowck(src, BorrowMode::Strict).unwrap_err();
         assert!(err.message.contains("mutable"));
+    }
+
+    #[test]
+    fn test_use_after_move_across_loop_iterations() {
+        let src = "\
+def consume(s: own str) -> int:
+    return 1
+
+def main() -> int:
+    let s = \"secret\"
+    let mut i = 0
+    while i < 3:
+        consume(s)
+        i += 1
+    return 0
+";
+        let err = run_borrowck(src, BorrowMode::Strict).unwrap_err();
+        assert!(err.message.contains("use of moved value"));
     }
 }

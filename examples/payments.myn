@@ -1,4 +1,4 @@
-# Example opaque cross-team package with Rattle-style contracts
+# Example opaque cross-team package with compile-time contracts
 
 def internal_fee(amount: int) -> int:
     return amount / 100

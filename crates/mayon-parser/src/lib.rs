@@ -50,10 +50,6 @@ impl<'a> Parser<'a> {
         &self.peek().kind
     }
 
-    fn peek_next_kind(&self) -> Option<&TokenKind> {
-        self.tokens.get(self.pos + 1).map(|t| &t.kind)
-    }
-
     fn advance(&mut self) -> &Token {
         let tok = &self.tokens[self.pos];
         if self.pos + 1 < self.tokens.len() {
@@ -113,9 +109,14 @@ impl<'a> Parser<'a> {
             match self.peek_kind() {
                 TokenKind::Def => items.push(Item::Function(self.parse_fn_def(exported)?)),
                 TokenKind::Struct => items.push(Item::Struct(self.parse_struct_def()?)),
+                TokenKind::Impl if !exported => items.push(self.parse_impl_block()?),
+                TokenKind::Extern if !exported => items.push(self.parse_extern_fn()?),
                 other => {
                     return Err(ParseError {
-                        message: format!("expected top-level `def` or `struct`, found {:?}", other),
+                        message: format!(
+                            "expected top-level `def`, `struct`, `impl`, or `extern`, found {:?}",
+                            other
+                        ),
                         span: self.peek().span,
                     });
                 }
@@ -128,6 +129,25 @@ impl<'a> Parser<'a> {
     fn parse_fn_def(&mut self, exported: bool) -> Result<FnDef, ParseError> {
         let start = self.expect(&TokenKind::Def, "expected `def`")?;
         let (name, _) = self.expect_ident("expected function name")?;
+        let mut type_params = Vec::new();
+        if matches!(self.peek_kind(), TokenKind::LBracket) {
+            self.advance();
+            if !matches!(self.peek_kind(), TokenKind::RBracket) {
+                loop {
+                    let (tp, _) = self.expect_ident("expected type parameter name")?;
+                    type_params.push(tp);
+                    if matches!(self.peek_kind(), TokenKind::Comma) {
+                        self.advance();
+                        if matches!(self.peek_kind(), TokenKind::RBracket) {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect(&TokenKind::RBracket, "expected `]` after type parameters")?;
+        }
         self.expect(&TokenKind::LParen, "expected `(`")?;
 
         let mut params = Vec::new();
@@ -183,6 +203,7 @@ impl<'a> Parser<'a> {
         Ok(FnDef {
             exported,
             name,
+            type_params,
             params,
             ret_type,
             contracts,
@@ -251,6 +272,91 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_impl_block(&mut self) -> Result<Item, ParseError> {
+        let start = self.expect(&TokenKind::Impl, "expected `impl`")?;
+        let (target, _) = self.expect_ident("expected struct name after `impl`")?;
+        self.expect(&TokenKind::Colon, "expected `:` after impl target")?;
+        self.expect(&TokenKind::Newline, "expected newline after `:`")?;
+        self.expect(&TokenKind::Indent, "expected indented impl body")?;
+
+        let mut methods = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                break;
+            }
+            methods.push(self.parse_fn_def(false)?);
+        }
+        self.expect(&TokenKind::Dedent, "expected dedent after impl body")?;
+        Ok(Item::Impl {
+            target,
+            methods,
+            span: start,
+        })
+    }
+
+    fn parse_extern_fn(&mut self) -> Result<Item, ParseError> {
+        let start = self.expect(&TokenKind::Extern, "expected `extern`")?;
+        self.expect(&TokenKind::Def, "expected `def` after `extern`")?;
+        let (name, _) = self.expect_ident("expected extern function name")?;
+        self.expect(&TokenKind::LParen, "expected `(`")?;
+
+        let mut params = Vec::new();
+        if !matches!(self.peek_kind(), TokenKind::RParen) {
+            loop {
+                let (pname, pspan) = self.expect_ident("expected parameter name")?;
+                self.expect(&TokenKind::Colon, "expected `:` after parameter name")?;
+                let ownership = match self.peek_kind() {
+                    TokenKind::Own => {
+                        self.advance();
+                        Ownership::Own
+                    }
+                    TokenKind::Ref => {
+                        self.advance();
+                        Ownership::Ref
+                    }
+                    TokenKind::Mut => {
+                        self.advance();
+                        self.expect(&TokenKind::Ref, "expected `ref` after `mut`")?;
+                        Ownership::MutRef
+                    }
+                    _ => Ownership::Default,
+                };
+                let ty = self.parse_type_expr()?;
+                params.push(Param {
+                    name: pname,
+                    ownership,
+                    ty,
+                    span: pspan,
+                });
+                if matches!(self.peek_kind(), TokenKind::Comma) {
+                    self.advance();
+                    if matches!(self.peek_kind(), TokenKind::RParen) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(&TokenKind::RParen, "expected `)`")?;
+
+        let ret_type = if matches!(self.peek_kind(), TokenKind::Arrow) {
+            self.advance();
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        self.expect_stmt_end()?;
+
+        Ok(Item::ExternFn {
+            name,
+            params,
+            ret_type,
+            span: start,
+        })
+    }
+
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
         let (name, span) = self.expect_ident("expected type name")?;
         let mut args = Vec::new();
@@ -294,37 +400,65 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for_range(),
+            TokenKind::Break => {
+                self.advance();
+                self.expect_stmt_end()?;
+                Ok(Stmt::Break(span))
+            }
+            TokenKind::Continue => {
+                self.advance();
+                self.expect_stmt_end()?;
+                Ok(Stmt::Continue(span))
+            }
             TokenKind::Pass => {
                 self.advance();
                 self.expect_stmt_end()?;
                 Ok(Stmt::Pass(span))
             }
-            TokenKind::Ident(_)
-                if matches!(
-                    self.peek_next_kind(),
-                    Some(TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq)
-                ) =>
-            {
-                let (target, _) = self.expect_ident("expected variable name")?;
-                let op = match self.advance().kind {
-                    TokenKind::Eq => AssignOp::Eq,
-                    TokenKind::PlusEq => AssignOp::PlusEq,
-                    TokenKind::MinusEq => AssignOp::MinusEq,
-                    _ => unreachable!(),
-                };
-                let value = self.parse_expr(0)?;
-                self.expect_stmt_end()?;
-                Ok(Stmt::Assign {
-                    target,
-                    op,
-                    value,
-                    span,
-                })
-            }
             _ => {
-                let expr = self.parse_expr(0)?;
-                self.expect_stmt_end()?;
-                Ok(Stmt::ExprStmt { expr, span })
+                let lhs = self.parse_expr(0)?;
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::Eq | TokenKind::PlusEq | TokenKind::MinusEq
+                ) {
+                    let op = match self.advance().kind {
+                        TokenKind::Eq => AssignOp::Eq,
+                        TokenKind::PlusEq => AssignOp::PlusEq,
+                        TokenKind::MinusEq => AssignOp::MinusEq,
+                        _ => unreachable!(),
+                    };
+                    let value = self.parse_expr(0)?;
+                    self.expect_stmt_end()?;
+                    match lhs {
+                        Expr::Var(target, _) => Ok(Stmt::Assign {
+                            target,
+                            op,
+                            value,
+                            span,
+                        }),
+                        Expr::FieldAccess { target, field, .. } => Ok(Stmt::FieldAssign {
+                            target: *target,
+                            field,
+                            op,
+                            value,
+                            span,
+                        }),
+                        Expr::Index { target, index, .. } => Ok(Stmt::IndexAssign {
+                            target: *target,
+                            index: *index,
+                            op,
+                            value,
+                            span,
+                        }),
+                        _ => Err(ParseError {
+                            message: "invalid assignment target".to_string(),
+                            span,
+                        }),
+                    }
+                } else {
+                    self.expect_stmt_end()?;
+                    Ok(Stmt::ExprStmt { expr: lhs, span })
+                }
             }
         }
     }
@@ -499,26 +633,34 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     let span = self.advance().span;
-                    let (method, _) = self.expect_ident("expected method name after `.`")?;
-                    self.expect(&TokenKind::LParen, "expected `(` after method name")?;
-                    let mut args = Vec::new();
-                    if !matches!(self.peek_kind(), TokenKind::RParen) {
-                        loop {
-                            args.push(self.parse_expr(0)?);
-                            if matches!(self.peek_kind(), TokenKind::Comma) {
-                                self.advance();
-                            } else {
-                                break;
+                    let (member, _) = self.expect_ident("expected field or method name after `.`")?;
+                    if matches!(self.peek_kind(), TokenKind::LParen) {
+                        self.advance();
+                        let mut args = Vec::new();
+                        if !matches!(self.peek_kind(), TokenKind::RParen) {
+                            loop {
+                                args.push(self.parse_expr(0)?);
+                                if matches!(self.peek_kind(), TokenKind::Comma) {
+                                    self.advance();
+                                } else {
+                                    break;
+                                }
                             }
                         }
+                        self.expect(&TokenKind::RParen, "expected `)` in method call")?;
+                        expr = Expr::MethodCall {
+                            target: Box::new(expr),
+                            method: member,
+                            args,
+                            span,
+                        };
+                    } else {
+                        expr = Expr::FieldAccess {
+                            target: Box::new(expr),
+                            field: member,
+                            span,
+                        };
                     }
-                    self.expect(&TokenKind::RParen, "expected `)` in method call")?;
-                    expr = Expr::MethodCall {
-                        target: Box::new(expr),
-                        method,
-                        args,
-                        span,
-                    };
                 }
                 _ => break,
             }
@@ -625,6 +767,371 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Formats a parsed [`Program`] AST with canonical 4-space indentation.
+pub fn format_program(prog: &Program) -> String {
+    let mut out = String::new();
+    for (idx, item) in prog.items.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        match item {
+            Item::Import { module, .. } => {
+                out.push_str(&format!("import {}\n", module));
+            }
+            Item::ExternFn {
+                name,
+                params,
+                ret_type,
+                ..
+            } => {
+                out.push_str(&format!("extern def {}(", name));
+                fmt_params(params, &mut out);
+                out.push(')');
+                if let Some(rt) = ret_type {
+                    out.push_str(" -> ");
+                    fmt_type(rt, &mut out);
+                }
+                out.push('\n');
+            }
+            Item::Struct(s) => {
+                out.push_str(&format!("struct {}:\n", s.name));
+                for (fname, fty) in &s.fields {
+                    out.push_str(&format!("    {}: ", fname));
+                    fmt_type(fty, &mut out);
+                    out.push('\n');
+                }
+            }
+            Item::Impl {
+                target, methods, ..
+            } => {
+                out.push_str(&format!("impl {}:\n", target));
+                for (m_idx, m) in methods.iter().enumerate() {
+                    if m_idx > 0 {
+                        out.push('\n');
+                    }
+                    fmt_fn(m, 1, &mut out);
+                }
+            }
+            Item::Function(f) => {
+                fmt_fn(f, 0, &mut out);
+            }
+        }
+    }
+    out
+}
+
+fn fmt_indent(depth: usize, out: &mut String) {
+    for _ in 0..depth {
+        out.push_str("    ");
+    }
+}
+
+fn fmt_type(ty: &TypeExpr, out: &mut String) {
+    out.push_str(&ty.name);
+    if !ty.args.is_empty() {
+        out.push('[');
+        for (i, a) in ty.args.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            fmt_type(a, out);
+        }
+        out.push(']');
+    }
+}
+
+fn fmt_params(params: &[Param], out: &mut String) {
+    for (i, p) in params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&p.name);
+        out.push_str(": ");
+        match p.ownership {
+            Ownership::Default => {}
+            Ownership::Own => out.push_str("own "),
+            Ownership::Ref => out.push_str("ref "),
+            Ownership::MutRef => out.push_str("mut ref "),
+        }
+        fmt_type(&p.ty, out);
+    }
+}
+
+fn fmt_fn(f: &FnDef, depth: usize, out: &mut String) {
+    fmt_indent(depth, out);
+    if f.exported {
+        out.push_str("export ");
+    }
+    out.push_str(&format!("def {}", f.name));
+    if !f.type_params.is_empty() {
+        out.push('[');
+        out.push_str(&f.type_params.join(", "));
+        out.push(']');
+    }
+    out.push('(');
+    fmt_params(&f.params, out);
+    out.push(')');
+    if let Some(rt) = &f.ret_type {
+        out.push_str(" -> ");
+        fmt_type(rt, out);
+    }
+    out.push_str(":\n");
+
+    for c in &f.contracts {
+        fmt_indent(depth + 1, out);
+        match c {
+            Contract::Requires(e, _) => {
+                out.push_str("requires ");
+                fmt_expr(e, out);
+            }
+            Contract::Ensures(e, _) => {
+                out.push_str("ensures ");
+                fmt_expr(e, out);
+            }
+        }
+        out.push('\n');
+    }
+    for s in &f.body {
+        fmt_stmt(s, depth + 1, out);
+    }
+}
+
+fn fmt_assign_op(op: AssignOp) -> &'static str {
+    match op {
+        AssignOp::Eq => "=",
+        AssignOp::PlusEq => "+=",
+        AssignOp::MinusEq => "-=",
+    }
+}
+
+fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
+    match stmt {
+        Stmt::Let {
+            name,
+            mutable,
+            ty,
+            value,
+            ..
+        } => {
+            fmt_indent(depth, out);
+            out.push_str("let ");
+            if *mutable {
+                out.push_str("mut ");
+            }
+            out.push_str(name);
+            if let Some(t) = ty {
+                out.push_str(": ");
+                fmt_type(t, out);
+            }
+            out.push_str(" = ");
+            fmt_expr(value, out);
+            out.push('\n');
+        }
+        Stmt::Assign {
+            target, op, value, ..
+        } => {
+            fmt_indent(depth, out);
+            out.push_str(&format!("{} {} ", target, fmt_assign_op(*op)));
+            fmt_expr(value, out);
+            out.push('\n');
+        }
+        Stmt::FieldAssign {
+            target,
+            field,
+            op,
+            value,
+            ..
+        } => {
+            fmt_indent(depth, out);
+            fmt_expr(target, out);
+            out.push_str(&format!(".{} {} ", field, fmt_assign_op(*op)));
+            fmt_expr(value, out);
+            out.push('\n');
+        }
+        Stmt::IndexAssign {
+            target,
+            index,
+            op,
+            value,
+            ..
+        } => {
+            fmt_indent(depth, out);
+            fmt_expr(target, out);
+            out.push('[');
+            fmt_expr(index, out);
+            out.push_str(&format!("] {} ", fmt_assign_op(*op)));
+            fmt_expr(value, out);
+            out.push('\n');
+        }
+        Stmt::Break(_) => {
+            fmt_indent(depth, out);
+            out.push_str("break\n");
+        }
+        Stmt::Continue(_) => {
+            fmt_indent(depth, out);
+            out.push_str("continue\n");
+        }
+        Stmt::Pass(_) => {
+            fmt_indent(depth, out);
+            out.push_str("pass\n");
+        }
+        Stmt::Return { value, .. } => {
+            fmt_indent(depth, out);
+            out.push_str("return");
+            if let Some(v) = value {
+                out.push(' ');
+                fmt_expr(v, out);
+            }
+            out.push('\n');
+        }
+        Stmt::If {
+            cond,
+            then_body,
+            elifs,
+            else_body,
+            ..
+        } => {
+            fmt_indent(depth, out);
+            out.push_str("if ");
+            fmt_expr(cond, out);
+            out.push_str(":\n");
+            for s in then_body {
+                fmt_stmt(s, depth + 1, out);
+            }
+            for (ec, eb) in elifs {
+                fmt_indent(depth, out);
+                out.push_str("elif ");
+                fmt_expr(ec, out);
+                out.push_str(":\n");
+                for s in eb {
+                    fmt_stmt(s, depth + 1, out);
+                }
+            }
+            if let Some(eb) = else_body {
+                fmt_indent(depth, out);
+                out.push_str("else:\n");
+                for s in eb {
+                    fmt_stmt(s, depth + 1, out);
+                }
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            fmt_indent(depth, out);
+            out.push_str("while ");
+            fmt_expr(cond, out);
+            out.push_str(":\n");
+            for s in body {
+                fmt_stmt(s, depth + 1, out);
+            }
+        }
+        Stmt::ForRange {
+            var,
+            start,
+            end,
+            body,
+            ..
+        } => {
+            fmt_indent(depth, out);
+            out.push_str(&format!("for {} in ", var));
+            fmt_expr(start, out);
+            out.push_str("..");
+            fmt_expr(end, out);
+            out.push_str(":\n");
+            for s in body {
+                fmt_stmt(s, depth + 1, out);
+            }
+        }
+        Stmt::ExprStmt { expr, .. } => {
+            fmt_indent(depth, out);
+            fmt_expr(expr, out);
+            out.push('\n');
+        }
+    }
+}
+
+fn fmt_expr(expr: &Expr, out: &mut String) {
+    match expr {
+        Expr::Int(v, _) => out.push_str(&v.to_string()),
+        Expr::Float(v, _) => out.push_str(&v.to_string()),
+        Expr::Bool(v, _) => out.push_str(if *v { "true" } else { "false" }),
+        Expr::Str(s, _) => out.push_str(&format!("{:?}", s)),
+        Expr::Var(v, _) => out.push_str(v),
+        Expr::ListLit(elems, _) => {
+            out.push('[');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(e, out);
+            }
+            out.push(']');
+        }
+        Expr::Index { target, index, .. } => {
+            fmt_expr(target, out);
+            out.push('[');
+            fmt_expr(index, out);
+            out.push(']');
+        }
+        Expr::MethodCall {
+            target,
+            method,
+            args,
+            ..
+        } => {
+            fmt_expr(target, out);
+            out.push_str(&format!(".{}(", method));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(a, out);
+            }
+            out.push(')');
+        }
+        Expr::FieldAccess { target, field, .. } => {
+            fmt_expr(target, out);
+            out.push_str(&format!(".{}", field));
+        }
+        Expr::Unary { op, expr, .. } => {
+            match op {
+                UnaryOp::Neg => out.push('-'),
+                UnaryOp::Not => out.push_str("not "),
+            }
+            fmt_expr(expr, out);
+        }
+        Expr::Binary { op, lhs, rhs, .. } => {
+            fmt_expr(lhs, out);
+            let op_str = match op {
+                BinOp::Add => "+",
+                BinOp::Sub => "-",
+                BinOp::Mul => "*",
+                BinOp::Div => "/",
+                BinOp::Mod => "%",
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                BinOp::And => "and",
+                BinOp::Or => "or",
+            };
+            out.push_str(&format!(" {} ", op_str));
+            fmt_expr(rhs, out);
+        }
+        Expr::Call { callee, args, .. } => {
+            out.push_str(&format!("{}(", callee));
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(a, out);
+            }
+            out.push(')');
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -682,5 +1189,75 @@ def test(n: int) -> int:
         let tokens = tokenize(src).unwrap();
         let err = parse(&tokens).unwrap_err();
         assert!(err.message.contains("expected `:`"));
+    }
+
+    #[test]
+    fn test_parse_impl_break_continue_and_mut_assign() {
+        let src = "\
+struct Point:
+    x: int
+    y: int
+
+impl Point:
+    def move_x(self: mut ref Point, dx: int):
+        self.x += dx
+
+def main() -> int:
+    let mut p = Point(1, 2)
+    p.x = 10
+    let arr = [1, 2, 3]
+    arr[0] = 5
+    for i in 0..5:
+        if i == 1:
+            continue
+        if i == 3:
+            break
+    return p.x + arr[0]
+";
+        let tokens = tokenize(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        assert_eq!(prog.items.len(), 3);
+    }
+
+    #[test]
+    fn test_parse_generic_fn() {
+        let src = "\
+def first[T](arr: ref List[T]) -> T:
+    return arr[0]
+";
+        let tokens = tokenize(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        match &prog.items[0] {
+            Item::Function(f) => {
+                assert_eq!(f.name, "first");
+                assert_eq!(f.type_params, vec!["T".to_string()]);
+            }
+            _ => panic!("expected function"),
+        }
+    }
+
+    #[test]
+    fn test_parse_extern_fn() {
+        let src = "extern def puts(s: str) -> int\n";
+        let tokens = tokenize(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        match &prog.items[0] {
+            Item::ExternFn { name, params, .. } => {
+                assert_eq!(name, "puts");
+                assert_eq!(params.len(), 1);
+            }
+            _ => panic!("expected extern fn"),
+        }
+    }
+
+    #[test]
+    fn test_format_program_roundtrip() {
+        let messy = "def add(  a:int,b:int )->int:\n    return   a+b\n";
+        let tokens = tokenize(messy).unwrap();
+        let prog = parse(&tokens).unwrap();
+        let formatted = format_program(&prog);
+        assert_eq!(formatted, "def add(a: int, b: int) -> int:\n    return a + b\n");
+        let reparsed = parse(&tokenize(&formatted).unwrap()).unwrap();
+        assert_eq!(prog.items.len(), reparsed.items.len());
     }
 }

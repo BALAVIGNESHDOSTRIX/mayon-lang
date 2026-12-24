@@ -51,6 +51,7 @@ pub enum TokenKind {
     Interface,
     Impl,
     Export,
+    Extern,
     Import,
     From,
     As,

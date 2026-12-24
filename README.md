@@ -1,6 +1,8 @@
 # Mayon
 
-**Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **Rust-level native speed and zero-GC memory safety**, **fast Cranelift compilation**, **Rattle-inspired formal contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), and a **Python-to-Mayon transpiler** (`mayon migrate`).
+**Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **Rust-level native speed and zero-GC memory safety**, **fast Cranelift compilation**, **compile-time contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), and a **Python-to-Mayon transpiler** (`mayon migrate`).
+
+Supports **Windows, macOS, and Linux** builds.
 
 ---
 

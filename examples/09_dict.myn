@@ -1,0 +1,13 @@
+# 09. Dictionary Type (Dict[str, int]) with deterministic Drop
+
+def main() -> int:
+    let scores: Dict[str, int] = dict_new()
+    scores.set("alice", 100)
+    scores.set("bob", 50)
+
+    if scores.has("alice"):
+        let total = scores.get("alice") + scores.get("bob")
+        print_str("Dictionary total:")
+        print_int(total)
+        return total
+    return 0

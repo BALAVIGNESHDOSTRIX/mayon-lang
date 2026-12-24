@@ -1,8 +1,4 @@
-# 07. Custom Types (struct)
-# Note: `struct` definitions are parsed into the AST (`mayon parse`).
-# Struct instantiation/field access in codegen and `interface`/`impl`
-# (Mayon uses composition + interfaces instead of Python class inheritance)
-# are designed in docs/01-language-spec.md and not yet lowered to Cranelift.
+# 07. Custom Types (struct instantiation and field access)
 
 struct Point:
     x: int
@@ -14,5 +10,10 @@ struct User:
     active: bool
 
 def main() -> int:
-    print_str("Custom struct definitions parsed successfully!")
-    return 0
+    let p = Point(10, 25)
+    let u = User(1, "Bala", true)
+    if u.active:
+        print_str(u.name)
+    let sum = p.x + p.y
+    print_int(sum)
+    return sum
