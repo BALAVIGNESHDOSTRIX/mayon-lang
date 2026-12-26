@@ -31,6 +31,8 @@ fn print_usage() {
     eprintln!("  mayon lint <file.myn>                  Run checks and report borrow/style warnings");
     eprintln!("  mayon debug <file.myn>                 Run with interactive source-level debugger (mdb)");
     eprintln!("  mayon lsp                              Start the stdio Language Server (LSP)");
+    eprintln!("  mayon new <project>                    Create a new Mayon project (mayon.toml + main.myn)");
+    eprintln!("  mayon --version                        Show Mayon version");
     eprintln!("  mayon --help                           Show this help message");
 }
 
@@ -340,6 +342,45 @@ fn main() {
     match args[1].as_str() {
         "--help" | "-h" | "help" => {
             print_usage();
+        }
+        "--version" | "-V" | "version" => {
+            println!("Mayon {}", env!("CARGO_PKG_VERSION"));
+        }
+        "new" => {
+            let name = args.get(2).unwrap_or_else(|| {
+                eprintln!("error: missing <project> name (e.g. `mayon new my_app`)");
+                process::exit(1);
+            });
+            let dir = Path::new(name);
+            if dir.exists() {
+                eprintln!("error: directory '{}' already exists", name);
+                process::exit(1);
+            }
+            fs::create_dir_all(dir).unwrap_or_else(|e| {
+                eprintln!("error creating '{}': {}", name, e);
+                process::exit(1);
+            });
+            let manifest = format!(
+                "[package]\nname = \"{}\"\nversion = \"0.1.0\"\nmayon = \"{}\"\n",
+                name,
+                env!("CARGO_PKG_VERSION")
+            );
+            fs::write(dir.join("mayon.toml"), manifest).unwrap_or_else(|e| {
+                eprintln!("error writing mayon.toml: {}", e);
+                process::exit(1);
+            });
+            let main_myn = format!(
+                "def main() -> int:\n    print_str(\"Hello from {}!\")\n    return 0\n",
+                name
+            );
+            fs::write(dir.join("main.myn"), main_myn).unwrap_or_else(|e| {
+                eprintln!("error writing main.myn: {}", e);
+                process::exit(1);
+            });
+            println!("Created Mayon project '{}':", name);
+            println!("  cd {}", name);
+            println!("  mayon main.myn");
+            println!("  mayon build main.myn");
         }
         "repl" | "shell" => {
             repl::run_repl();

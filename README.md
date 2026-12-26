@@ -9,39 +9,70 @@
 
 **Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **near-Rust native execution speed and zero-GC memory safety**, **fast Cranelift compilation**, **built-in multithreading & multiprocessing**, **compile-time & runtime contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), **Python-like standard library modules** (`io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`), an interactive **source-level debugger (`mayon debug`)**, a **built-in LSP (`mayon lsp`)**, and a **Python-to-Mayon transpiler** (`mayon migrate`).
 
-Supports **Windows, macOS, and Linux** builds.
+Supports **Windows, macOS, and Linux** as a standalone native toolchain — **no Rust installation required for end users**.
 
 ---
 
-## Quick Start
+## Install Mayon (Standalone, No Rust Required)
 
-```powershell
-# Run all workspace tests (94 tests)
-cargo test --workspace
+<details open>
+<summary><strong>Windows (Installer or PowerShell)</strong></summary>
 
-# Run an example via Cranelift JIT
-cargo run -p mayon-driver -- run examples/12_stdlib_and_debugger.myn
+1. **Windows `.msi` Installer (Recommended):** Download and run `mayon-0.2.0-x64.msi` from Releases — installs `mayon.exe` + `mayon_rt.lib` to `C:\Program Files\Mayon\bin` and adds `mayon` to your `PATH` automatically.
+2. **PowerShell One-Liner:**
+   ```powershell
+   irm https://raw.githubusercontent.com/BALAVIGNESHDOSTRIX/mayon-lang/main/install.ps1 | iex
+   ```
 
-# Run with release optimization & bounds-check elimination
-cargo run --release -p mayon-driver -- run --release examples/list_sum.myn
+</details>
 
-# Build a standalone native executable (AOT, direct system linker or rustc fallback)
-cargo run --release -p mayon-driver -- build benchmarks/bench_parallel.myn target/bench_parallel.exe
+<details>
+<summary><strong>macOS & Linux</strong></summary>
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/BALAVIGNESHDOSTRIX/mayon-lang/main/install.sh | bash
+```
+
+</details>
+
+Verify your installation from any terminal:
+
+```bash
+mayon --version
+```
+
+---
+
+## Quick Start (Pure `mayon` CLI)
+
+```bash
+# Start the interactive Mayon shell (REPL)
+mayon
+
+# Create a new Mayon project (mayon.toml + main.myn)
+mayon new hello_app
+cd hello_app
+
+# Run directly (just like `python main.myn`)
+mayon main.myn
+
+# Compile to a standalone native executable (AOT, no Rust required)
+mayon build main.myn
 
 # Launch the interactive source-level debugger (mdb)
-cargo run -p mayon-driver -- debug examples/12_stdlib_and_debugger.myn
+mayon debug main.myn
 
-# Start the built-in stdio Language Server (LSP)
-cargo run -p mayon-driver -- lsp
+# Start the built-in stdio Language Server (for VS Code / Neovim / Zed)
+mayon lsp
 
 # Build an opaque cross-team package (.myni interface + .mylib binary)
-cargo run -p mayon-driver -- build-lib examples/payments.myn target/pkg
+mayon build-lib payments.myn pkg_out
 
-# Check multiple files in parallel (aggregates diagnostics across all files)
-cargo run -p mayon-driver -- check examples/checkout.myn examples/list_sum.myn
+# Check multiple files in parallel
+mayon check checkout.myn list_sum.myn
 
 # Transpile an existing Python script to Mayon
-cargo run -p mayon-driver -- migrate benchmarks/bench_orders.py target/migrated_orders.myn
+mayon migrate app.py app.myn
 ```
 
 ---
@@ -50,7 +81,7 @@ cargo run -p mayon-driver -- migrate benchmarks/bench_orders.py target/migrated_
 
 - **Language Core:** Top-level `const` (compile-time folded), tagged `enum` (unit & payload variants), exhaustive `match` / `case` pattern matching, and `Option[T]` / `Result[T, E]` with `?` propagation.
 - **Runtime Hardening:** Refcounted per-scope `str` reclamation (zero leaks in long-running loops/servers), exact `line:col` runtime trap diagnostics, and crash-isolated recoverable REPL sessions.
-- **Toolchain & DX:** Direct system-linker AOT (`cc`/`clang`/`gcc` + `mayon_rt` staticlib without requiring `rustc`), built-in `mayon lsp` (JSON-RPC 2.0 diagnostics, hover, document symbols), and interactive `(mdb)` debugger (`mayon debug`, `breakpoint()`, `pdb.set_trace()`).
+- **Toolchain & DX:** Standalone installers (`.msi`, `install.ps1`, `install.sh`), `mayon new <project>`, `mayon --version`, direct system-linker AOT (`cc`/`clang`/`gcc` + `mayon_rt` staticlib), built-in `mayon lsp`, and interactive `(mdb)` debugger (`mayon debug`, `breakpoint()`, `pdb.set_trace()`).
 - **Python-Like Stdlib (`import io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`):** Streaming file handles (`io.open`, `readline`, `readlines`, `seek`, `tell`), recursive directory ops (`os.makedirs`, `os.rmtree`, `os.args`), monotonic/UTC clocks (`time.perf_counter`, `utc_iso`, `format_utc`), tempfiles (`tempfile.mkstemp`, `mkdtemp`, `write_temp`), zero-dependency JSON, and TCP/UDP/DNS/HTTP (`GET` & `POST`).
 
 ---
@@ -86,7 +117,7 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `mayon-codegen-cranelift` | Cranelift JIT (including `jit_run_debug`) & AOT (`.obj`/`.o`/`.mylib` + C-ABI `main`) backend with inline `#[repr(C)]` `List` access, loop-invariant hoisting, and IR inlining |
 | `mayon-rt` | Thread-safe C-ABI runtime (refcounted `str`/`List`/`Dict`/`Struct`/`Enum`, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, async `proc_spawn`, streaming `io`, `os`, `time`, `tempfile`, `json`, TCP/UDP/DNS/HTTP, `(mdb)` debugger) |
 | `mayon-migrate` | Python-to-Mayon transpiler + `migration-report.md` generator |
-| `mayon-driver` | `mayon` CLI (`repl`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `migrate`, `fmt`) |
+| `mayon-driver` | `mayon` CLI (`repl`, `new`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `migrate`, `fmt`) |
 
 ---
 
@@ -97,6 +128,24 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 - **Multiprocessing:** `proc_spawn(cmd)`, `proc_pid(handle)`, `proc_wait(handle)`, `proc_try_wait(handle)`, `proc_kill(handle)`, `proc_run(cmd)`, `proc_output(cmd)`
 
 See [docs/07-runtime-stdlib-interop.md](docs/07-runtime-stdlib-interop.md) for the complete C-ABI specification and worker-pool examples.
+
+---
+
+## Building from Source (Compiler Contributors)
+
+Only needed if you are hacking on `mayonc` itself:
+
+```powershell
+# Run all workspace tests (94 tests)
+cargo test --workspace
+
+# Install locally from source into ~/.mayon/bin
+.\install.ps1          # Windows
+./install.sh           # macOS / Linux
+
+# Build the Windows .msi installer
+.\installer\build_msi.ps1
+```
 
 ---
 
