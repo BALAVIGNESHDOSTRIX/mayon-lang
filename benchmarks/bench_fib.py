@@ -3,6 +3,7 @@ def fib(n: int) -> int:
         return n
     return fib(n - 1) + fib(n - 2)
 
+
 if __name__ == "__main__":
-    res = fib(30)
+    res = fib(35)
     print(res)

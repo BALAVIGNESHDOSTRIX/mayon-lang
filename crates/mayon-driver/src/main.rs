@@ -8,9 +8,18 @@ use mayon_borrowck::BorrowMode;
 use mayon_typeck::ExternalFn;
 use mayon_verify::ProofCache;
 
+mod lsp;
+mod repl;
+
 fn print_usage() {
-    eprintln!("Mayon Compiler & Toolchain CLI (v0.1.0)");
+    eprintln!(
+        "Mayon Compiler & Toolchain CLI (v{}) — by BALAVIGNESH M",
+        env!("CARGO_PKG_VERSION")
+    );
     eprintln!("Usage:");
+    eprintln!("  mayon                                  Start the interactive Mayon shell (REPL)");
+    eprintln!("  mayon repl                             Start the interactive Mayon shell (REPL)");
+    eprintln!("  mayon <file.myn>                       Run a Mayon source file directly (shorthand for run)");
     eprintln!("  mayon lex <file.myn>                   Tokenize a Mayon source file");
     eprintln!("  mayon parse <file.myn>                 Parse a Mayon source file and print AST");
     eprintln!("  mayon check <file1.myn> [file2.myn...] Type-check, borrow-check, and verify in parallel");
@@ -20,6 +29,8 @@ fn print_usage() {
     eprintln!("  mayon migrate <in.py> <out.myn>        Transpile Python to Mayon + migration-report.md");
     eprintln!("  mayon fmt <file.myn>                   Format a Mayon source file in place");
     eprintln!("  mayon lint <file.myn>                  Run checks and report borrow/style warnings");
+    eprintln!("  mayon debug <file.myn>                 Run with interactive source-level debugger (mdb)");
+    eprintln!("  mayon lsp                              Start the stdio Language Server (LSP)");
     eprintln!("  mayon --help                           Show this help message");
 }
 
@@ -30,6 +41,10 @@ fn read_file(path: &str) -> String {
     })
 }
 
+fn is_stdlib_module(name: &str) -> bool {
+    matches!(name, "os" | "io" | "net" | "time" | "tempfile" | "json" | "pdb")
+}
+
 fn load_imports(source_path: &str, imports: &[String]) -> Vec<ExternalFn> {
     let mut externals = Vec::new();
     let base_dir = Path::new(source_path)
@@ -38,6 +53,9 @@ fn load_imports(source_path: &str, imports: &[String]) -> Vec<ExternalFn> {
         .unwrap_or_else(|| Path::new("."));
 
     for mod_name in imports {
+        if is_stdlib_module(mod_name) {
+            continue;
+        }
         let candidates = [
             base_dir.join(format!("{}.myni", mod_name)),
             Path::new("target/pkg").join(format!("{}.myni", mod_name)),
@@ -71,6 +89,9 @@ fn find_mylibs(source_path: &str, imports: &[String]) -> Vec<PathBuf> {
         .unwrap_or_else(|| Path::new("."));
 
     for mod_name in imports {
+        if is_stdlib_module(mod_name) {
+            continue;
+        }
         let candidates = [
             base_dir.join(format!("{}.mylib", mod_name)),
             Path::new("target/pkg").join(format!("{}.mylib", mod_name)),
@@ -86,6 +107,57 @@ fn find_mylibs(source_path: &str, imports: &[String]) -> Vec<PathBuf> {
         libs.push(lib_path.clone());
     }
     libs
+}
+
+fn find_mayon_rt_staticlib() -> Option<PathBuf> {
+    let lib_name = if cfg!(windows) {
+        "mayon_rt.lib"
+    } else {
+        "libmayon_rt.a"
+    };
+    let mut candidates = Vec::new();
+    if let Ok(exe) = env::current_exe() {
+        if let Some(exe_dir) = exe.parent() {
+            candidates.push(exe_dir.join(lib_name));
+            candidates.push(exe_dir.join("lib").join(lib_name));
+        }
+    }
+    candidates.push(PathBuf::from("target/release").join(lib_name));
+    candidates.push(PathBuf::from("target/debug").join(lib_name));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn try_direct_system_link(
+    obj_path: &Path,
+    staticlib: &Path,
+    mylibs: &[PathBuf],
+    out_file: &str,
+) -> Option<bool> {
+    let linkers: &[&str] = if cfg!(windows) {
+        &["clang", "gcc"]
+    } else {
+        &["cc", "clang", "gcc"]
+    };
+    for linker in linkers {
+        let mut cmd = Command::new(linker);
+        cmd.arg(obj_path);
+        for lib in mylibs {
+            cmd.arg(lib);
+        }
+        cmd.arg(staticlib);
+        if cfg!(windows) {
+            cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"]);
+        } else {
+            cmd.args(["-lpthread", "-ldl", "-lm"]);
+        }
+        cmd.arg("-o").arg(out_file);
+        match cmd.status() {
+            Ok(status) => return Some(status.success()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Some(false),
+        }
+    }
+    None
 }
 
 fn find_mayon_rt_rlib() -> Result<(PathBuf, PathBuf), String> {
@@ -190,6 +262,36 @@ fn report_error(path: &str, src: &str, msg: &str, span: mayon_lexer::Span) -> ! 
     process::exit(1);
 }
 
+fn compile_frontend_result(
+    path: &str,
+    mode: BorrowMode,
+) -> Result<
+    (
+        mayon_typeck::TypedProgram,
+        Vec<mayon_borrowck::BorrowWarning>,
+        mayon_verify::VerifyReport,
+        Vec<String>,
+    ),
+    String,
+> {
+    let src = fs::read_to_string(path)
+        .map_err(|e| format!("error: failed to read '{}': {}", path, e))?;
+    let tokens = mayon_lexer::tokenize(&src)
+        .map_err(|e| format!("error in '{}': {}", path, e))?;
+    let ast = mayon_parser::parse(&tokens)
+        .map_err(|e| format!("error in '{}': {}", path, e))?;
+    let hir = mayon_hir::lower(&ast);
+    let externals = load_imports(path, &hir.imports);
+    let mut typed = mayon_typeck::check_with_imports(&hir, &externals)
+        .map_err(|e| format!("error in '{}': {}", path, e))?;
+    let warnings = mayon_borrowck::check_borrows(&typed, mode)
+        .map_err(|e| format!("error in '{}': {}", path, e))?;
+    let mut cache = ProofCache::new();
+    let vreport = mayon_verify::verify_and_optimize(&mut typed, &mut cache)
+        .map_err(|e| format!("error in '{}': {}", path, e))?;
+    Ok((typed, warnings, vreport, hir.imports))
+}
+
 fn compile_frontend(
     path: &str,
     mode: BorrowMode,
@@ -216,16 +318,51 @@ fn compile_frontend(
     (typed, warnings, vreport, hir.imports)
 }
 
+fn run_file(path: &str, release: bool) {
+    let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
+    for w in &warnings {
+        eprintln!("{}", w);
+    }
+    let ret = mayon_codegen_cranelift::jit_run_with_opt(&typed, release).unwrap_or_else(|e| {
+        eprintln!("codegen/runtime error in '{}': {}", path, e);
+        process::exit(1);
+    });
+    println!("main() returned: {}", ret);
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
-        print_usage();
-        process::exit(1);
+        repl::run_repl();
+        return;
     }
 
     match args[1].as_str() {
         "--help" | "-h" | "help" => {
             print_usage();
+        }
+        "repl" | "shell" => {
+            repl::run_repl();
+        }
+        "lsp" => {
+            lsp::run_lsp();
+        }
+        "debug" => {
+            let path = args.get(2).unwrap_or_else(|| {
+                eprintln!("error: missing <file.myn> argument");
+                process::exit(1);
+            });
+            let src = read_file(path);
+            let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
+            for w in &warnings {
+                eprintln!("{}", w);
+            }
+            let ret = mayon_codegen_cranelift::jit_run_debug(&typed, path, &src)
+                .unwrap_or_else(|e| {
+                    eprintln!("debugger error in '{}': {}", path, e);
+                    process::exit(1);
+                });
+            println!("main() returned: {}", ret);
         }
         "lex" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -263,17 +400,19 @@ fn main() {
                 eprintln!("error: missing <file.myn> argument");
                 process::exit(1);
             }
-            thread::scope(|s| {
+            let mut failed = false;
+            let results: Vec<Result<(String, Vec<String>), String>> = thread::scope(|s| {
                 let handles: Vec<_> = files
                     .iter()
                     .map(|&path| {
                         s.spawn(move || {
                             let (typed, warnings, vreport, _) =
-                                compile_frontend(path, BorrowMode::Ergonomic);
-                            for w in &warnings {
-                                eprintln!("{}: {}", path, w);
-                            }
-                            println!(
+                                compile_frontend_result(path, BorrowMode::Ergonomic)?;
+                            let warn_msgs: Vec<String> = warnings
+                                .iter()
+                                .map(|w| format!("{}: {}", path, w))
+                                .collect();
+                            let ok_msg = format!(
                                 "check ok ({}): {} fn(s), {} contract(s) proved, {} bounds check(s) eliminated ({} warning(s))",
                                 path,
                                 typed.functions.len(),
@@ -281,13 +420,29 @@ fn main() {
                                 vreport.bounds_eliminated,
                                 warnings.len()
                             );
+                            Ok((ok_msg, warn_msgs))
                         })
                     })
                     .collect();
-                for h in handles {
-                    h.join().unwrap();
-                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
+            for res in results {
+                match res {
+                    Ok((ok_msg, warn_msgs)) => {
+                        for wm in warn_msgs {
+                            eprintln!("{}", wm);
+                        }
+                        println!("{}", ok_msg);
+                    }
+                    Err(err_msg) => {
+                        eprintln!("{}", err_msg);
+                        failed = true;
+                    }
+                }
+            }
+            if failed {
+                process::exit(1);
+            }
         }
         "run" => {
             let mut release = false;
@@ -303,17 +458,7 @@ fn main() {
                 eprintln!("error: missing <file.myn> argument");
                 process::exit(1);
             });
-            let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
-            for w in &warnings {
-                eprintln!("{}", w);
-            }
-            let ret = mayon_codegen_cranelift::jit_run_with_opt(&typed, release).unwrap_or_else(
-                |e| {
-                    eprintln!("codegen/runtime error in '{}': {}", path, e);
-                    process::exit(1);
-                },
-            );
-            println!("main() returned: {}", ret);
+            run_file(path, release);
         }
         "build" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -338,6 +483,28 @@ fn main() {
             let obj_ext = if cfg!(windows) { "obj" } else { "o" };
             let obj_path = PathBuf::from(format!("{}.{}", out_file, obj_ext));
             let entry_path = PathBuf::from(format!("{}.entry.rs", out_file));
+            let mylibs = find_mylibs(path, &imports);
+
+            if let Some(staticlib) = find_mayon_rt_staticlib() {
+                mayon_codegen_cranelift::emit_executable_object_with_entry(
+                    &typed,
+                    &obj_path,
+                    true,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("error building '{}': {}", out_file, e);
+                    process::exit(1);
+                });
+                if let Some(ok) = try_direct_system_link(&obj_path, &staticlib, &mylibs, &out_file) {
+                    let _ = fs::remove_file(&obj_path);
+                    if !ok {
+                        eprintln!("error: system linking failed");
+                        process::exit(1);
+                    }
+                    println!("built native executable (direct link): {}", out_file);
+                    return;
+                }
+            }
 
             mayon_codegen_cranelift::emit_executable_object(&typed, &obj_path).unwrap_or_else(
                 |e| {
@@ -377,12 +544,16 @@ fn main() {
         mayon_rt::__mayon_dict_retain as *const () as usize,
         mayon_rt::__mayon_dict_free as *const () as usize,
         mayon_rt::__mayon_panic_div_zero as *const () as usize,
+        mayon_rt::__mayon_panic_div_zero_at as *const () as usize,
         mayon_rt::__mayon_panic_contract as *const () as usize,
+        mayon_rt::__mayon_panic_contract_at as *const () as usize,
         mayon_rt::__mayon_str_len as *const () as usize,
         mayon_rt::__mayon_str_eq as *const () as usize,
         mayon_rt::__mayon_str_concat as *const () as usize,
+        mayon_rt::__mayon_str_retain as *const () as usize,
         mayon_rt::__mayon_str_free as *const () as usize,
         mayon_rt::__mayon_rt_cleanup as *const () as usize,
+        mayon_rt::__mayon_print_exit as *const () as usize,
         mayon_rt::__mayon_list_set_elem_drop as *const () as usize,
         mayon_rt::__mayon_struct_set_field_drop as *const () as usize,
         mayon_rt::__mayon_dict_set_val_drop as *const () as usize,
@@ -394,6 +565,126 @@ fn main() {
         mayon_rt::fs_remove as *const () as usize,
         mayon_rt::env_get as *const () as usize,
         mayon_rt::time_now_ms as *const () as usize,
+        mayon_rt::time_sleep_ms as *const () as usize,
+        mayon_rt::fs_append as *const () as usize,
+        mayon_rt::fs_mkdir as *const () as usize,
+        mayon_rt::fs_rmdir as *const () as usize,
+        mayon_rt::fs_is_file as *const () as usize,
+        mayon_rt::fs_is_dir as *const () as usize,
+        mayon_rt::fs_copy as *const () as usize,
+        mayon_rt::fs_rename as *const () as usize,
+        mayon_rt::fs_size as *const () as usize,
+        mayon_rt::fs_list_dir as *const () as usize,
+        mayon_rt::env_set as *const () as usize,
+        mayon_rt::env_remove as *const () as usize,
+        mayon_rt::env_has as *const () as usize,
+        mayon_rt::os_cwd as *const () as usize,
+        mayon_rt::os_chdir as *const () as usize,
+        mayon_rt::os_name as *const () as usize,
+        mayon_rt::os_arch as *const () as usize,
+        mayon_rt::os_pid as *const () as usize,
+        mayon_rt::os_exit as *const () as usize,
+        mayon_rt::proc_run as *const () as usize,
+        mayon_rt::proc_output as *const () as usize,
+        mayon_rt::path_join as *const () as usize,
+        mayon_rt::path_basename as *const () as usize,
+        mayon_rt::path_dirname as *const () as usize,
+        mayon_rt::path_ext as *const () as usize,
+        mayon_rt::cpu_count as *const () as usize,
+        mayon_rt::thread_id as *const () as usize,
+        mayon_rt::thread_sleep_ms as *const () as usize,
+        mayon_rt::thread_spawn as *const () as usize,
+        mayon_rt::thread_join as *const () as usize,
+        mayon_rt::thread_is_finished as *const () as usize,
+        mayon_rt::mutex_new as *const () as usize,
+        mayon_rt::mutex_lock as *const () as usize,
+        mayon_rt::mutex_unlock as *const () as usize,
+        mayon_rt::mutex_free as *const () as usize,
+        mayon_rt::atomic_new as *const () as usize,
+        mayon_rt::atomic_load as *const () as usize,
+        mayon_rt::atomic_store as *const () as usize,
+        mayon_rt::atomic_add as *const () as usize,
+        mayon_rt::atomic_cas as *const () as usize,
+        mayon_rt::atomic_free as *const () as usize,
+        mayon_rt::chan_new as *const () as usize,
+        mayon_rt::chan_send as *const () as usize,
+        mayon_rt::chan_recv as *const () as usize,
+        mayon_rt::chan_try_recv as *const () as usize,
+        mayon_rt::chan_len as *const () as usize,
+        mayon_rt::chan_close as *const () as usize,
+        mayon_rt::chan_free as *const () as usize,
+        mayon_rt::proc_spawn as *const () as usize,
+        mayon_rt::proc_pid as *const () as usize,
+        mayon_rt::proc_wait as *const () as usize,
+        mayon_rt::proc_try_wait as *const () as usize,
+        mayon_rt::proc_kill as *const () as usize,
+        mayon_rt::json_parse as *const () as usize,
+        mayon_rt::json_is_valid as *const () as usize,
+        mayon_rt::json_get_str as *const () as usize,
+        mayon_rt::json_get_int as *const () as usize,
+        mayon_rt::json_get_float as *const () as usize,
+        mayon_rt::json_get_bool as *const () as usize,
+        mayon_rt::json_has as *const () as usize,
+        mayon_rt::json_stringify as *const () as usize,
+        mayon_rt::json_obj_new as *const () as usize,
+        mayon_rt::json_obj_set_str as *const () as usize,
+        mayon_rt::json_obj_set_int as *const () as usize,
+        mayon_rt::json_obj_set_bool as *const () as usize,
+        mayon_rt::json_free as *const () as usize,
+        mayon_rt::net_tcp_listen as *const () as usize,
+        mayon_rt::net_tcp_local_port as *const () as usize,
+        mayon_rt::net_tcp_accept as *const () as usize,
+        mayon_rt::net_tcp_connect as *const () as usize,
+        mayon_rt::net_tcp_write as *const () as usize,
+        mayon_rt::net_tcp_read as *const () as usize,
+        mayon_rt::net_tcp_close as *const () as usize,
+        mayon_rt::net_tcp_listener_close as *const () as usize,
+        mayon_rt::http_get as *const () as usize,
+        mayon_rt::http_respond as *const () as usize,
+        mayon_rt::io_open as *const () as usize,
+        mayon_rt::io_read as *const () as usize,
+        mayon_rt::io_read_n as *const () as usize,
+        mayon_rt::io_readline as *const () as usize,
+        mayon_rt::io_readlines as *const () as usize,
+        mayon_rt::io_write as *const () as usize,
+        mayon_rt::io_flush as *const () as usize,
+        mayon_rt::io_seek as *const () as usize,
+        mayon_rt::io_tell as *const () as usize,
+        mayon_rt::io_close as *const () as usize,
+        mayon_rt::fs_mkdir_all as *const () as usize,
+        mayon_rt::fs_remove_all as *const () as usize,
+        mayon_rt::fs_read_lines as *const () as usize,
+        mayon_rt::os_argc as *const () as usize,
+        mayon_rt::os_argv as *const () as usize,
+        mayon_rt::os_args as *const () as usize,
+        mayon_rt::os_home_dir as *const () as usize,
+        mayon_rt::path_abs as *const () as usize,
+        mayon_rt::path_is_abs as *const () as usize,
+        mayon_rt::time_now_sec as *const () as usize,
+        mayon_rt::time_sleep_sec as *const () as usize,
+        mayon_rt::time_monotonic_ms as *const () as usize,
+        mayon_rt::time_monotonic_ns as *const () as usize,
+        mayon_rt::time_perf_counter as *const () as usize,
+        mayon_rt::time_utc_iso as *const () as usize,
+        mayon_rt::time_format_utc as *const () as usize,
+        mayon_rt::tempfile_gettempdir as *const () as usize,
+        mayon_rt::tempfile_mkstemp as *const () as usize,
+        mayon_rt::tempfile_mkdtemp as *const () as usize,
+        mayon_rt::tempfile_write_temp as *const () as usize,
+        mayon_rt::tempfile_cleanup as *const () as usize,
+        mayon_rt::net_tcp_set_timeout_ms as *const () as usize,
+        mayon_rt::net_udp_bind as *const () as usize,
+        mayon_rt::net_udp_local_port as *const () as usize,
+        mayon_rt::net_udp_send_to as *const () as usize,
+        mayon_rt::net_udp_recv_from as *const () as usize,
+        mayon_rt::net_udp_close as *const () as usize,
+        mayon_rt::net_dns_lookup as *const () as usize,
+        mayon_rt::http_post as *const () as usize,
+        mayon_rt::__mayon_dbg_enter as *const () as usize,
+        mayon_rt::__mayon_dbg_exit as *const () as usize,
+        mayon_rt::__mayon_dbg_step as *const () as usize,
+        mayon_rt::__mayon_dbg_set_local as *const () as usize,
+        mayon_rt::breakpoint as *const () as usize,
     ];
     std::hint::black_box(_keep);
     let ret = unsafe { __mayon_main() };
@@ -410,7 +701,6 @@ fn main() {
                 eprintln!("error locating runtime: {}", e);
                 process::exit(1);
             });
-            let mylibs = find_mylibs(path, &imports);
 
             let mut cmd = Command::new("rustc");
             cmd.arg(&entry_path)
@@ -537,9 +827,13 @@ fn main() {
             println!("formatted '{}'", path);
         }
         other => {
-            eprintln!("error: unknown command '{}'", other);
-            print_usage();
-            process::exit(1);
+            if other.ends_with(".myn") {
+                run_file(other, false);
+            } else {
+                eprintln!("error: unknown command '{}'", other);
+                print_usage();
+                process::exit(1);
+            }
         }
     }
 }

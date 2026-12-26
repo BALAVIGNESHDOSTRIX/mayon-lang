@@ -12,11 +12,20 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use mayon_parser::{BinOp, Ownership, UnaryOp};
-use mayon_typeck::{Ty, TypedContract, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt};
+use mayon_typeck::{
+    Ty, TypedContract, TypedExpr, TypedExprKind, TypedFn, TypedPattern, TypedProgram, TypedStmt,
+};
 
 fn cl_type(ty: &Ty) -> Option<Type> {
     match ty {
-        Ty::I64 | Ty::Str | Ty::List(_) | Ty::Dict(_, _) | Ty::Struct(_) => Some(types::I64),
+        Ty::I64
+        | Ty::Str
+        | Ty::List(_)
+        | Ty::Dict(_, _)
+        | Ty::Struct(_)
+        | Ty::Enum(_)
+        | Ty::Option(_)
+        | Ty::Result(_, _) => Some(types::I64),
         Ty::F64 => Some(types::F64),
         Ty::Bool => Some(types::I8),
         Ty::Void => None,
@@ -101,6 +110,11 @@ fn format_expr(e: &TypedExpr) -> String {
             let a: Vec<String> = args.iter().map(format_expr).collect();
             format!("struct#{}({})", struct_id, a.join(", "))
         }
+        TypedExprKind::EnumInit { tag, args } => {
+            let a: Vec<String> = args.iter().map(format_expr).collect();
+            format!("enum#{}({})", tag, a.join(", "))
+        }
+        TypedExprKind::Try { expr } => format!("{}?", format_expr(expr)),
         TypedExprKind::FieldAccess {
             target, field_idx, ..
         } => {
@@ -135,6 +149,7 @@ fn format_expr(e: &TypedExpr) -> String {
             let a: Vec<String> = args.iter().map(format_expr).collect();
             format!("{}({})", callee, a.join(", "))
         }
+        TypedExprKind::FuncAddr(name) => name.clone(),
     }
 }
 
@@ -142,7 +157,7 @@ fn declare_runtime_imports<M: Module>(
     module: &mut M,
     func_ids: &mut HashMap<String, (FuncId, Ty)>,
 ) -> Result<(), String> {
-    let specs: [(&str, &[Type], Option<Type>, Ty); 42] = [
+    let specs: [(&str, &[Type], Option<Type>, Ty); 166] = [
         ("print_int", &[types::I64], None, Ty::Void),
         ("print_float", &[types::F64], None, Ty::Void),
         ("print_bool", &[types::I8], None, Ty::Void),
@@ -233,7 +248,9 @@ fn declare_runtime_imports<M: Module>(
         ("__mayon_dict_retain", &[types::I64], None, Ty::Void),
         ("__mayon_dict_free", &[types::I64], None, Ty::Void),
         ("__mayon_panic_div_zero", &[], None, Ty::Void),
+        ("__mayon_panic_div_zero_at", &[types::I64, types::I64], None, Ty::Void),
         ("__mayon_panic_contract", &[types::I64], None, Ty::Void),
+        ("__mayon_panic_contract_at", &[types::I64, types::I64, types::I64], None, Ty::Void),
         ("__mayon_str_len", &[types::I64], Some(types::I64), Ty::I64),
         (
             "__mayon_str_eq",
@@ -247,8 +264,10 @@ fn declare_runtime_imports<M: Module>(
             Some(types::I64),
             Ty::Str,
         ),
+        ("__mayon_str_retain", &[types::I64], None, Ty::Void),
         ("__mayon_str_free", &[types::I64], None, Ty::Void),
         ("__mayon_rt_cleanup", &[], None, Ty::Void),
+        ("__mayon_print_exit", &[types::I64], None, Ty::Void),
         (
             "__mayon_list_set_elem_drop",
             &[types::I64, types::I64],
@@ -280,6 +299,126 @@ fn declare_runtime_imports<M: Module>(
         ("fs_remove", &[types::I64], Some(types::I8), Ty::Bool),
         ("env_get", &[types::I64], Some(types::I64), Ty::Str),
         ("time_now_ms", &[], Some(types::I64), Ty::I64),
+        ("time_sleep_ms", &[types::I64], None, Ty::Void),
+        ("fs_append", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("fs_mkdir", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_rmdir", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_is_file", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_is_dir", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_copy", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("fs_rename", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("fs_size", &[types::I64], Some(types::I64), Ty::I64),
+        ("fs_list_dir", &[types::I64], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("env_set", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("env_remove", &[types::I64], Some(types::I8), Ty::Bool),
+        ("env_has", &[types::I64], Some(types::I8), Ty::Bool),
+        ("os_cwd", &[], Some(types::I64), Ty::Str),
+        ("os_chdir", &[types::I64], Some(types::I8), Ty::Bool),
+        ("os_name", &[], Some(types::I64), Ty::Str),
+        ("os_arch", &[], Some(types::I64), Ty::Str),
+        ("os_pid", &[], Some(types::I64), Ty::I64),
+        ("os_exit", &[types::I64], None, Ty::Void),
+        ("proc_run", &[types::I64], Some(types::I64), Ty::I64),
+        ("proc_output", &[types::I64], Some(types::I64), Ty::Str),
+        ("path_join", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("path_basename", &[types::I64], Some(types::I64), Ty::Str),
+        ("path_dirname", &[types::I64], Some(types::I64), Ty::Str),
+        ("path_ext", &[types::I64], Some(types::I64), Ty::Str),
+        ("cpu_count", &[], Some(types::I64), Ty::I64),
+        ("thread_id", &[], Some(types::I64), Ty::I64),
+        ("thread_sleep_ms", &[types::I64], None, Ty::Void),
+        ("thread_spawn", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("thread_join", &[types::I64], Some(types::I64), Ty::I64),
+        ("thread_is_finished", &[types::I64], Some(types::I8), Ty::Bool),
+        ("mutex_new", &[], Some(types::I64), Ty::I64),
+        ("mutex_lock", &[types::I64], None, Ty::Void),
+        ("mutex_unlock", &[types::I64], None, Ty::Void),
+        ("mutex_free", &[types::I64], None, Ty::Void),
+        ("atomic_new", &[types::I64], Some(types::I64), Ty::I64),
+        ("atomic_load", &[types::I64], Some(types::I64), Ty::I64),
+        ("atomic_store", &[types::I64, types::I64], None, Ty::Void),
+        ("atomic_add", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("atomic_cas", &[types::I64, types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("atomic_free", &[types::I64], None, Ty::Void),
+        ("chan_new", &[], Some(types::I64), Ty::I64),
+        ("chan_send", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("chan_recv", &[types::I64], Some(types::I64), Ty::I64),
+        ("chan_try_recv", &[types::I64], Some(types::I64), Ty::I64),
+        ("chan_len", &[types::I64], Some(types::I64), Ty::I64),
+        ("chan_close", &[types::I64], None, Ty::Void),
+        ("chan_free", &[types::I64], None, Ty::Void),
+        ("proc_spawn", &[types::I64], Some(types::I64), Ty::I64),
+        ("proc_pid", &[types::I64], Some(types::I64), Ty::I64),
+        ("proc_wait", &[types::I64], Some(types::I64), Ty::I64),
+        ("proc_try_wait", &[types::I64], Some(types::I64), Ty::I64),
+        ("proc_kill", &[types::I64], Some(types::I8), Ty::Bool),
+        ("json_parse", &[types::I64], Some(types::I64), Ty::I64),
+        ("json_is_valid", &[types::I64], Some(types::I8), Ty::Bool),
+        ("json_get_str", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("json_get_int", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("json_get_float", &[types::I64, types::I64], Some(types::F64), Ty::F64),
+        ("json_get_bool", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("json_has", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("json_stringify", &[types::I64], Some(types::I64), Ty::Str),
+        ("json_obj_new", &[], Some(types::I64), Ty::I64),
+        ("json_obj_set_str", &[types::I64, types::I64, types::I64], None, Ty::Void),
+        ("json_obj_set_int", &[types::I64, types::I64, types::I64], None, Ty::Void),
+        ("json_obj_set_bool", &[types::I64, types::I64, types::I8], None, Ty::Void),
+        ("json_free", &[types::I64], None, Ty::Void),
+        ("net_tcp_listen", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_tcp_local_port", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_tcp_accept", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_tcp_connect", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_tcp_write", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("net_tcp_read", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("net_tcp_close", &[types::I64], None, Ty::Void),
+        ("net_tcp_listener_close", &[types::I64], None, Ty::Void),
+        ("http_get", &[types::I64], Some(types::I64), Ty::Str),
+        ("http_respond", &[types::I64, types::I64, types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("io_open", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("io_read", &[types::I64], Some(types::I64), Ty::Str),
+        ("io_read_n", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("io_readline", &[types::I64], Some(types::I64), Ty::Str),
+        ("io_readlines", &[types::I64], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("io_write", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("io_flush", &[types::I64], Some(types::I8), Ty::Bool),
+        ("io_seek", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("io_tell", &[types::I64], Some(types::I64), Ty::I64),
+        ("io_close", &[types::I64], None, Ty::Void),
+        ("fs_mkdir_all", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_remove_all", &[types::I64], Some(types::I8), Ty::Bool),
+        ("fs_read_lines", &[types::I64], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("os_argc", &[], Some(types::I64), Ty::I64),
+        ("os_argv", &[types::I64], Some(types::I64), Ty::Str),
+        ("os_args", &[], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("os_home_dir", &[], Some(types::I64), Ty::Str),
+        ("path_abs", &[types::I64], Some(types::I64), Ty::Str),
+        ("path_is_abs", &[types::I64], Some(types::I8), Ty::Bool),
+        ("time_now_sec", &[], Some(types::F64), Ty::F64),
+        ("time_sleep_sec", &[types::F64], None, Ty::Void),
+        ("time_monotonic_ms", &[], Some(types::I64), Ty::I64),
+        ("time_monotonic_ns", &[], Some(types::I64), Ty::I64),
+        ("time_perf_counter", &[], Some(types::F64), Ty::F64),
+        ("time_utc_iso", &[], Some(types::I64), Ty::Str),
+        ("time_format_utc", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("tempfile_gettempdir", &[], Some(types::I64), Ty::Str),
+        ("tempfile_mkstemp", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("tempfile_mkdtemp", &[types::I64], Some(types::I64), Ty::Str),
+        ("tempfile_write_temp", &[types::I64, types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("tempfile_cleanup", &[types::I64], Some(types::I8), Ty::Bool),
+        ("net_tcp_set_timeout_ms", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("net_udp_bind", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_udp_local_port", &[types::I64], Some(types::I64), Ty::I64),
+        ("net_udp_send_to", &[types::I64, types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("net_udp_recv_from", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("net_udp_close", &[types::I64], None, Ty::Void),
+        ("net_dns_lookup", &[types::I64], Some(types::I64), Ty::Str),
+        ("http_post", &[types::I64, types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("__mayon_dbg_enter", &[types::I64, types::I64], None, Ty::Void),
+        ("__mayon_dbg_exit", &[], None, Ty::Void),
+        ("__mayon_dbg_step", &[types::I64, types::I64], None, Ty::Void),
+        ("__mayon_dbg_set_local", &[types::I64, types::I64, types::I64], None, Ty::Void),
+        ("breakpoint", &[], None, Ty::Void),
     ];
 
     for (name, params, ret, ty) in specs {
@@ -301,18 +440,29 @@ fn declare_runtime_imports<M: Module>(
 
 /// Compiles a [`TypedProgram`] into a native `.mylib` object archive on disk.
 pub fn emit_mylib(program: &TypedProgram, out_path: &Path) -> Result<(), String> {
-    emit_object_internal(program, out_path, None)
+    emit_object_internal(program, out_path, None, false)
 }
 
 /// Compiles a [`TypedProgram`] into a native object file with `main` exported as `__mayon_main`.
 pub fn emit_executable_object(program: &TypedProgram, out_path: &Path) -> Result<(), String> {
-    emit_object_internal(program, out_path, Some("__mayon_main"))
+    emit_executable_object_with_entry(program, out_path, false)
+}
+
+/// Compiles a [`TypedProgram`] into a native object file, optionally emitting a C-ABI `main`
+/// wrapper so the object can be linked directly by a system C linker without `rustc`.
+pub fn emit_executable_object_with_entry(
+    program: &TypedProgram,
+    out_path: &Path,
+    emit_c_main: bool,
+) -> Result<(), String> {
+    emit_object_internal(program, out_path, Some("__mayon_main"), emit_c_main)
 }
 
 fn emit_object_internal(
     program: &TypedProgram,
     out_path: &Path,
     export_main_as: Option<&str>,
+    emit_c_main: bool,
 ) -> Result<(), String> {
     let mut flag_builder = settings::builder();
     flag_builder
@@ -377,9 +527,50 @@ fn emit_object_internal(
         func_ids.insert(f.name.clone(), (id, f.ret_type.clone()));
     }
 
+    let allow_inline_list =
+        cfg!(target_pointer_width = "64") && program.externals.is_empty() && !program_uses_threads(program);
+    let inlinable_fns = collect_inlinable_fns(program);
     let mut builder_ctx = FunctionBuilderContext::new();
     for f in &program.functions {
-        compile_fn(f, &mut module, &mut builder_ctx, &func_ids)?;
+        compile_fn(f, &mut module, &mut builder_ctx, &func_ids, &inlinable_fns, allow_inline_list, false)?;
+    }
+
+    if emit_c_main {
+        if let Some(&(mayon_main_id, _)) = func_ids.get("main") {
+            let mut c_sig = module.make_signature();
+            c_sig.returns.push(AbiParam::new(types::I32));
+            let c_main_id = module
+                .declare_function("main", Linkage::Export, &c_sig)
+                .map_err(|e| e.to_string())?;
+            let mut ctx = module.make_context();
+            ctx.func.signature = c_sig;
+            {
+                let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+                let entry_bb = builder.create_block();
+                builder.switch_to_block(entry_bb);
+                builder.seal_block(entry_bb);
+
+                let mayon_main_ref = module.declare_func_in_func(mayon_main_id, builder.func);
+                let call = builder.ins().call(mayon_main_ref, &[]);
+                let ret_val = builder.inst_results(call)[0];
+
+                let (cleanup_id, _) = func_ids["__mayon_rt_cleanup"];
+                let cleanup_ref = module.declare_func_in_func(cleanup_id, builder.func);
+                builder.ins().call(cleanup_ref, &[]);
+
+                let (print_exit_id, _) = func_ids["__mayon_print_exit"];
+                let print_exit_ref = module.declare_func_in_func(print_exit_id, builder.func);
+                builder.ins().call(print_exit_ref, &[ret_val]);
+
+                let zero = builder.ins().iconst(types::I32, 0);
+                builder.ins().return_(&[zero]);
+                builder.finalize();
+            }
+            module
+                .define_function(c_main_id, &mut ctx)
+                .map_err(|e| e.to_string())?;
+            module.clear_context(&mut ctx);
+        }
     }
 
     let product = module.finish();
@@ -399,6 +590,22 @@ pub fn jit_run(program: &TypedProgram) -> Result<i64, String> {
 
 /// Compiles a [`TypedProgram`] with Cranelift JIT (`release = true` uses speed opt_level) and runs `main()`.
 pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, String> {
+    jit_run_internal(program, release, false)
+}
+
+/// Compiles a [`TypedProgram`] with debug instrumentation and runs `main()` under `(mdb)`.
+pub fn jit_run_debug(
+    program: &TypedProgram,
+    source_path: &str,
+    source_text: &str,
+) -> Result<i64, String> {
+    mayon_rt::dbg_configure(source_path, source_text, true);
+    let res = jit_run_internal(program, false, true);
+    mayon_rt::dbg_reset();
+    res
+}
+
+fn jit_run_internal(program: &TypedProgram, release: bool, debug_mode: bool) -> Result<i64, String> {
     if !program.externals.is_empty() {
         return Err(
             "programs with external .myni imports cannot run in JIT mode; compile AOT with `mayon build` and link against the .mylib archive"
@@ -469,8 +676,16 @@ pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, St
         mayon_rt::__mayon_panic_div_zero as *const u8,
     );
     jit_builder.symbol(
+        "__mayon_panic_div_zero_at",
+        mayon_rt::__mayon_panic_div_zero_at as *const u8,
+    );
+    jit_builder.symbol(
         "__mayon_panic_contract",
         mayon_rt::__mayon_panic_contract as *const u8,
+    );
+    jit_builder.symbol(
+        "__mayon_panic_contract_at",
+        mayon_rt::__mayon_panic_contract_at as *const u8,
     );
     jit_builder.symbol("__mayon_str_len", mayon_rt::__mayon_str_len as *const u8);
     jit_builder.symbol("__mayon_str_eq", mayon_rt::__mayon_str_eq as *const u8);
@@ -478,10 +693,15 @@ pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, St
         "__mayon_str_concat",
         mayon_rt::__mayon_str_concat as *const u8,
     );
+    jit_builder.symbol("__mayon_str_retain", mayon_rt::__mayon_str_retain as *const u8);
     jit_builder.symbol("__mayon_str_free", mayon_rt::__mayon_str_free as *const u8);
     jit_builder.symbol(
         "__mayon_rt_cleanup",
         mayon_rt::__mayon_rt_cleanup as *const u8,
+    );
+    jit_builder.symbol(
+        "__mayon_print_exit",
+        mayon_rt::__mayon_print_exit as *const u8,
     );
     jit_builder.symbol(
         "__mayon_list_set_elem_drop",
@@ -503,6 +723,126 @@ pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, St
     jit_builder.symbol("fs_remove", mayon_rt::fs_remove as *const u8);
     jit_builder.symbol("env_get", mayon_rt::env_get as *const u8);
     jit_builder.symbol("time_now_ms", mayon_rt::time_now_ms as *const u8);
+    jit_builder.symbol("time_sleep_ms", mayon_rt::time_sleep_ms as *const u8);
+    jit_builder.symbol("fs_append", mayon_rt::fs_append as *const u8);
+    jit_builder.symbol("fs_mkdir", mayon_rt::fs_mkdir as *const u8);
+    jit_builder.symbol("fs_rmdir", mayon_rt::fs_rmdir as *const u8);
+    jit_builder.symbol("fs_is_file", mayon_rt::fs_is_file as *const u8);
+    jit_builder.symbol("fs_is_dir", mayon_rt::fs_is_dir as *const u8);
+    jit_builder.symbol("fs_copy", mayon_rt::fs_copy as *const u8);
+    jit_builder.symbol("fs_rename", mayon_rt::fs_rename as *const u8);
+    jit_builder.symbol("fs_size", mayon_rt::fs_size as *const u8);
+    jit_builder.symbol("fs_list_dir", mayon_rt::fs_list_dir as *const u8);
+    jit_builder.symbol("env_set", mayon_rt::env_set as *const u8);
+    jit_builder.symbol("env_remove", mayon_rt::env_remove as *const u8);
+    jit_builder.symbol("env_has", mayon_rt::env_has as *const u8);
+    jit_builder.symbol("os_cwd", mayon_rt::os_cwd as *const u8);
+    jit_builder.symbol("os_chdir", mayon_rt::os_chdir as *const u8);
+    jit_builder.symbol("os_name", mayon_rt::os_name as *const u8);
+    jit_builder.symbol("os_arch", mayon_rt::os_arch as *const u8);
+    jit_builder.symbol("os_pid", mayon_rt::os_pid as *const u8);
+    jit_builder.symbol("os_exit", mayon_rt::os_exit as *const u8);
+    jit_builder.symbol("proc_run", mayon_rt::proc_run as *const u8);
+    jit_builder.symbol("proc_output", mayon_rt::proc_output as *const u8);
+    jit_builder.symbol("path_join", mayon_rt::path_join as *const u8);
+    jit_builder.symbol("path_basename", mayon_rt::path_basename as *const u8);
+    jit_builder.symbol("path_dirname", mayon_rt::path_dirname as *const u8);
+    jit_builder.symbol("path_ext", mayon_rt::path_ext as *const u8);
+    jit_builder.symbol("cpu_count", mayon_rt::cpu_count as *const u8);
+    jit_builder.symbol("thread_id", mayon_rt::thread_id as *const u8);
+    jit_builder.symbol("thread_sleep_ms", mayon_rt::thread_sleep_ms as *const u8);
+    jit_builder.symbol("thread_spawn", mayon_rt::thread_spawn as *const u8);
+    jit_builder.symbol("thread_join", mayon_rt::thread_join as *const u8);
+    jit_builder.symbol("thread_is_finished", mayon_rt::thread_is_finished as *const u8);
+    jit_builder.symbol("mutex_new", mayon_rt::mutex_new as *const u8);
+    jit_builder.symbol("mutex_lock", mayon_rt::mutex_lock as *const u8);
+    jit_builder.symbol("mutex_unlock", mayon_rt::mutex_unlock as *const u8);
+    jit_builder.symbol("mutex_free", mayon_rt::mutex_free as *const u8);
+    jit_builder.symbol("atomic_new", mayon_rt::atomic_new as *const u8);
+    jit_builder.symbol("atomic_load", mayon_rt::atomic_load as *const u8);
+    jit_builder.symbol("atomic_store", mayon_rt::atomic_store as *const u8);
+    jit_builder.symbol("atomic_add", mayon_rt::atomic_add as *const u8);
+    jit_builder.symbol("atomic_cas", mayon_rt::atomic_cas as *const u8);
+    jit_builder.symbol("atomic_free", mayon_rt::atomic_free as *const u8);
+    jit_builder.symbol("chan_new", mayon_rt::chan_new as *const u8);
+    jit_builder.symbol("chan_send", mayon_rt::chan_send as *const u8);
+    jit_builder.symbol("chan_recv", mayon_rt::chan_recv as *const u8);
+    jit_builder.symbol("chan_try_recv", mayon_rt::chan_try_recv as *const u8);
+    jit_builder.symbol("chan_len", mayon_rt::chan_len as *const u8);
+    jit_builder.symbol("chan_close", mayon_rt::chan_close as *const u8);
+    jit_builder.symbol("chan_free", mayon_rt::chan_free as *const u8);
+    jit_builder.symbol("proc_spawn", mayon_rt::proc_spawn as *const u8);
+    jit_builder.symbol("proc_pid", mayon_rt::proc_pid as *const u8);
+    jit_builder.symbol("proc_wait", mayon_rt::proc_wait as *const u8);
+    jit_builder.symbol("proc_try_wait", mayon_rt::proc_try_wait as *const u8);
+    jit_builder.symbol("proc_kill", mayon_rt::proc_kill as *const u8);
+    jit_builder.symbol("json_parse", mayon_rt::json_parse as *const u8);
+    jit_builder.symbol("json_is_valid", mayon_rt::json_is_valid as *const u8);
+    jit_builder.symbol("json_get_str", mayon_rt::json_get_str as *const u8);
+    jit_builder.symbol("json_get_int", mayon_rt::json_get_int as *const u8);
+    jit_builder.symbol("json_get_float", mayon_rt::json_get_float as *const u8);
+    jit_builder.symbol("json_get_bool", mayon_rt::json_get_bool as *const u8);
+    jit_builder.symbol("json_has", mayon_rt::json_has as *const u8);
+    jit_builder.symbol("json_stringify", mayon_rt::json_stringify as *const u8);
+    jit_builder.symbol("json_obj_new", mayon_rt::json_obj_new as *const u8);
+    jit_builder.symbol("json_obj_set_str", mayon_rt::json_obj_set_str as *const u8);
+    jit_builder.symbol("json_obj_set_int", mayon_rt::json_obj_set_int as *const u8);
+    jit_builder.symbol("json_obj_set_bool", mayon_rt::json_obj_set_bool as *const u8);
+    jit_builder.symbol("json_free", mayon_rt::json_free as *const u8);
+    jit_builder.symbol("net_tcp_listen", mayon_rt::net_tcp_listen as *const u8);
+    jit_builder.symbol("net_tcp_local_port", mayon_rt::net_tcp_local_port as *const u8);
+    jit_builder.symbol("net_tcp_accept", mayon_rt::net_tcp_accept as *const u8);
+    jit_builder.symbol("net_tcp_connect", mayon_rt::net_tcp_connect as *const u8);
+    jit_builder.symbol("net_tcp_write", mayon_rt::net_tcp_write as *const u8);
+    jit_builder.symbol("net_tcp_read", mayon_rt::net_tcp_read as *const u8);
+    jit_builder.symbol("net_tcp_close", mayon_rt::net_tcp_close as *const u8);
+    jit_builder.symbol("net_tcp_listener_close", mayon_rt::net_tcp_listener_close as *const u8);
+    jit_builder.symbol("http_get", mayon_rt::http_get as *const u8);
+    jit_builder.symbol("http_respond", mayon_rt::http_respond as *const u8);
+    jit_builder.symbol("io_open", mayon_rt::io_open as *const u8);
+    jit_builder.symbol("io_read", mayon_rt::io_read as *const u8);
+    jit_builder.symbol("io_read_n", mayon_rt::io_read_n as *const u8);
+    jit_builder.symbol("io_readline", mayon_rt::io_readline as *const u8);
+    jit_builder.symbol("io_readlines", mayon_rt::io_readlines as *const u8);
+    jit_builder.symbol("io_write", mayon_rt::io_write as *const u8);
+    jit_builder.symbol("io_flush", mayon_rt::io_flush as *const u8);
+    jit_builder.symbol("io_seek", mayon_rt::io_seek as *const u8);
+    jit_builder.symbol("io_tell", mayon_rt::io_tell as *const u8);
+    jit_builder.symbol("io_close", mayon_rt::io_close as *const u8);
+    jit_builder.symbol("fs_mkdir_all", mayon_rt::fs_mkdir_all as *const u8);
+    jit_builder.symbol("fs_remove_all", mayon_rt::fs_remove_all as *const u8);
+    jit_builder.symbol("fs_read_lines", mayon_rt::fs_read_lines as *const u8);
+    jit_builder.symbol("os_argc", mayon_rt::os_argc as *const u8);
+    jit_builder.symbol("os_argv", mayon_rt::os_argv as *const u8);
+    jit_builder.symbol("os_args", mayon_rt::os_args as *const u8);
+    jit_builder.symbol("os_home_dir", mayon_rt::os_home_dir as *const u8);
+    jit_builder.symbol("path_abs", mayon_rt::path_abs as *const u8);
+    jit_builder.symbol("path_is_abs", mayon_rt::path_is_abs as *const u8);
+    jit_builder.symbol("time_now_sec", mayon_rt::time_now_sec as *const u8);
+    jit_builder.symbol("time_sleep_sec", mayon_rt::time_sleep_sec as *const u8);
+    jit_builder.symbol("time_monotonic_ms", mayon_rt::time_monotonic_ms as *const u8);
+    jit_builder.symbol("time_monotonic_ns", mayon_rt::time_monotonic_ns as *const u8);
+    jit_builder.symbol("time_perf_counter", mayon_rt::time_perf_counter as *const u8);
+    jit_builder.symbol("time_utc_iso", mayon_rt::time_utc_iso as *const u8);
+    jit_builder.symbol("time_format_utc", mayon_rt::time_format_utc as *const u8);
+    jit_builder.symbol("tempfile_gettempdir", mayon_rt::tempfile_gettempdir as *const u8);
+    jit_builder.symbol("tempfile_mkstemp", mayon_rt::tempfile_mkstemp as *const u8);
+    jit_builder.symbol("tempfile_mkdtemp", mayon_rt::tempfile_mkdtemp as *const u8);
+    jit_builder.symbol("tempfile_write_temp", mayon_rt::tempfile_write_temp as *const u8);
+    jit_builder.symbol("tempfile_cleanup", mayon_rt::tempfile_cleanup as *const u8);
+    jit_builder.symbol("net_tcp_set_timeout_ms", mayon_rt::net_tcp_set_timeout_ms as *const u8);
+    jit_builder.symbol("net_udp_bind", mayon_rt::net_udp_bind as *const u8);
+    jit_builder.symbol("net_udp_local_port", mayon_rt::net_udp_local_port as *const u8);
+    jit_builder.symbol("net_udp_send_to", mayon_rt::net_udp_send_to as *const u8);
+    jit_builder.symbol("net_udp_recv_from", mayon_rt::net_udp_recv_from as *const u8);
+    jit_builder.symbol("net_udp_close", mayon_rt::net_udp_close as *const u8);
+    jit_builder.symbol("net_dns_lookup", mayon_rt::net_dns_lookup as *const u8);
+    jit_builder.symbol("http_post", mayon_rt::http_post as *const u8);
+    jit_builder.symbol("__mayon_dbg_enter", mayon_rt::__mayon_dbg_enter as *const u8);
+    jit_builder.symbol("__mayon_dbg_exit", mayon_rt::__mayon_dbg_exit as *const u8);
+    jit_builder.symbol("__mayon_dbg_step", mayon_rt::__mayon_dbg_step as *const u8);
+    jit_builder.symbol("__mayon_dbg_set_local", mayon_rt::__mayon_dbg_set_local as *const u8);
+    jit_builder.symbol("breakpoint", mayon_rt::breakpoint as *const u8);
 
     let mut module = JITModule::new(jit_builder);
     let mut func_ids: HashMap<String, (FuncId, Ty)> = HashMap::new();
@@ -525,9 +865,26 @@ pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, St
         func_ids.insert(f.name.clone(), (id, f.ret_type.clone()));
     }
 
+    let allow_inline_list = !debug_mode
+        && cfg!(target_pointer_width = "64")
+        && program.externals.is_empty()
+        && !program_uses_threads(program);
+    let inlinable_fns = if debug_mode {
+        HashMap::new()
+    } else {
+        collect_inlinable_fns(program)
+    };
     let mut builder_ctx = FunctionBuilderContext::new();
     for f in &program.functions {
-        compile_fn(f, &mut module, &mut builder_ctx, &func_ids)?;
+        compile_fn(
+            f,
+            &mut module,
+            &mut builder_ctx,
+            &func_ids,
+            &inlinable_fns,
+            allow_inline_list,
+            debug_mode,
+        )?;
     }
 
     module.finalize_definitions().map_err(|e| e.to_string())?;
@@ -541,11 +898,364 @@ pub fn jit_run_with_opt(program: &TypedProgram, release: bool) -> Result<i64, St
 
     let code_ptr = module.get_finalized_function(*main_id);
     let main_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(code_ptr) };
-    Ok(main_fn())
+    // Serialize in-process JIT execution so __mayon_rt_cleanup() never frees
+    // strings owned by a concurrently executing JIT run (e.g., parallel tests).
+    static JIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _jit_guard = JIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ret = main_fn();
+    mayon_rt::__mayon_rt_cleanup();
+    Ok(ret)
+}
+
+fn program_uses_threads(program: &TypedProgram) -> bool {
+    fn stmt_uses_threads(s: &TypedStmt) -> bool {
+        match s {
+            TypedStmt::Let { value, .. }
+            | TypedStmt::Assign { value, .. }
+            | TypedStmt::ExprStmt { expr: value, .. } => expr_uses_threads(value),
+            TypedStmt::FieldAssign { target, value, .. } => {
+                expr_uses_threads(target) || expr_uses_threads(value)
+            }
+            TypedStmt::IndexAssign {
+                target,
+                index,
+                value,
+                ..
+            } => expr_uses_threads(target) || expr_uses_threads(index) || expr_uses_threads(value),
+            TypedStmt::Return { value, .. } => value.as_ref().is_some_and(expr_uses_threads),
+            TypedStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                expr_uses_threads(cond)
+                    || then_body.iter().any(stmt_uses_threads)
+                    || else_body.iter().any(stmt_uses_threads)
+            }
+            TypedStmt::While { cond, body, .. } => {
+                expr_uses_threads(cond) || body.iter().any(stmt_uses_threads)
+            }
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                expr_uses_threads(scrutinee)
+                    || arms.iter().any(|a| a.body.iter().any(stmt_uses_threads))
+            }
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => false,
+        }
+    }
+    fn expr_uses_threads(e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::Call { callee, args } => {
+                callee == "thread_spawn" || args.iter().any(expr_uses_threads)
+            }
+            TypedExprKind::FuncAddr(_) => true,
+            TypedExprKind::ListLit(es)
+            | TypedExprKind::StructInit { args: es, .. }
+            | TypedExprKind::EnumInit { args: es, .. } => es.iter().any(expr_uses_threads),
+            TypedExprKind::Try { expr } => expr_uses_threads(expr),
+            TypedExprKind::Index { target, index, .. } => {
+                expr_uses_threads(target) || expr_uses_threads(index)
+            }
+            TypedExprKind::MethodCall { target, args, .. } => {
+                expr_uses_threads(target) || args.iter().any(expr_uses_threads)
+            }
+            TypedExprKind::FieldAccess { target, .. } => expr_uses_threads(target),
+            TypedExprKind::Unary { expr, .. } => expr_uses_threads(expr),
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                expr_uses_threads(lhs) || expr_uses_threads(rhs)
+            }
+            _ => false,
+        }
+    }
+    program
+        .functions
+        .iter()
+        .any(|f| f.body.iter().any(stmt_uses_threads))
 }
 
 fn is_heap_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Dict(_, _) | Ty::Struct(_))
+    matches!(
+        ty,
+        Ty::Str
+            | Ty::List(_)
+            | Ty::Dict(_, _)
+            | Ty::Struct(_)
+            | Ty::Enum(_)
+            | Ty::Option(_)
+            | Ty::Result(_, _)
+    )
+}
+
+fn is_scalar_inline_ty(ty: &Ty) -> bool {
+    matches!(ty, Ty::I64 | Ty::F64 | Ty::Bool)
+}
+
+fn count_stmts(stmts: &[TypedStmt]) -> usize {
+    let mut n = 0usize;
+    for s in stmts {
+        n += 1;
+        match s {
+            TypedStmt::If {
+                then_body,
+                else_body,
+                ..
+            } => {
+                n += count_stmts(then_body) + count_stmts(else_body);
+            }
+            TypedStmt::While { body, .. } => {
+                n += count_stmts(body);
+            }
+            TypedStmt::Match { arms, .. } => {
+                for a in arms {
+                    n += count_stmts(&a.body);
+                }
+            }
+            _ => {}
+        }
+    }
+    n
+}
+
+fn stmts_have_loop_or_funcaddr(stmts: &[TypedStmt]) -> bool {
+    fn expr_bad(e: &TypedExpr) -> bool {
+        match &e.kind {
+            TypedExprKind::FuncAddr(_)
+            | TypedExprKind::ListLit(_)
+            | TypedExprKind::StructInit { .. }
+            | TypedExprKind::EnumInit { .. }
+            | TypedExprKind::Try { .. } => true,
+            TypedExprKind::Call { args, .. } => args.iter().any(expr_bad),
+            TypedExprKind::MethodCall { target, args, .. } => {
+                expr_bad(target) || args.iter().any(expr_bad)
+            }
+            TypedExprKind::Index { target, index, .. } => expr_bad(target) || expr_bad(index),
+            TypedExprKind::FieldAccess { target, .. } | TypedExprKind::Unary { expr: target, .. } => {
+                expr_bad(target)
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => expr_bad(lhs) || expr_bad(rhs),
+            _ => false,
+        }
+    }
+    for s in stmts {
+        match s {
+            TypedStmt::While { .. } => return true,
+            TypedStmt::Let { value, .. }
+            | TypedStmt::Assign { value, .. }
+            | TypedStmt::ExprStmt { expr: value, .. } => {
+                if expr_bad(value) {
+                    return true;
+                }
+            }
+            TypedStmt::Return { value, .. } => {
+                if value.as_ref().is_some_and(expr_bad) {
+                    return true;
+                }
+            }
+            TypedStmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                if expr_bad(cond)
+                    || stmts_have_loop_or_funcaddr(then_body)
+                    || stmts_have_loop_or_funcaddr(else_body)
+                {
+                    return true;
+                }
+            }
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                if expr_bad(scrutinee) || arms.iter().any(|a| stmts_have_loop_or_funcaddr(&a.body)) {
+                    return true;
+                }
+            }
+            TypedStmt::FieldAssign { .. } | TypedStmt::IndexAssign { .. } => return true,
+            TypedStmt::Break(_) | TypedStmt::Continue(_) => return true,
+        }
+    }
+    false
+}
+
+fn collect_inlinable_fns(program: &TypedProgram) -> HashMap<String, TypedFn> {
+    let mut out = HashMap::new();
+    for f in &program.functions {
+        if f.name == "main" || !f.contracts.is_empty() {
+            continue;
+        }
+        if !is_scalar_inline_ty(&f.ret_type) {
+            continue;
+        }
+        if !f.params.iter().all(|(_, _, ty)| is_scalar_inline_ty(ty)) {
+            continue;
+        }
+        if count_stmts(&f.body) > 16 || stmts_have_loop_or_funcaddr(&f.body) {
+            continue;
+        }
+        out.insert(f.name.clone(), f.clone());
+    }
+    out
+}
+
+/// Collects `List` variable names that are indexed or `.len()`-checked in `body`
+/// and are never reassigned, pushed to, or passed to a function call in `body`.
+fn collect_hoistable_lists(
+    cond: &TypedExpr,
+    body: &[TypedStmt],
+    vars: &HashMap<String, (Variable, Ty)>,
+) -> Vec<String> {
+    use std::collections::HashSet;
+    let mut used: HashSet<String> = HashSet::new();
+    let mut tainted: HashSet<String> = HashSet::new();
+
+    fn scan_expr(
+        e: &TypedExpr,
+        used: &mut HashSet<String>,
+        tainted: &mut HashSet<String>,
+    ) {
+        match &e.kind {
+            TypedExprKind::Index { target, index, .. } => {
+                if let TypedExprKind::Var(name) = &target.kind {
+                    used.insert(name.clone());
+                } else {
+                    scan_expr(target, used, tainted);
+                }
+                scan_expr(index, used, tainted);
+            }
+            TypedExprKind::MethodCall {
+                target,
+                method,
+                args,
+            } => {
+                if let TypedExprKind::Var(name) = &target.kind {
+                    if method == "len" {
+                        used.insert(name.clone());
+                    } else {
+                        tainted.insert(name.clone());
+                    }
+                } else {
+                    scan_expr(target, used, tainted);
+                }
+                for a in args {
+                    if let TypedExprKind::Var(name) = &a.kind {
+                        tainted.insert(name.clone());
+                    } else {
+                        scan_expr(a, used, tainted);
+                    }
+                }
+            }
+            TypedExprKind::Call { args, .. } => {
+                for a in args {
+                    if let TypedExprKind::Var(name) = &a.kind {
+                        tainted.insert(name.clone());
+                    } else {
+                        scan_expr(a, used, tainted);
+                    }
+                }
+            }
+            TypedExprKind::ListLit(es)
+            | TypedExprKind::StructInit { args: es, .. }
+            | TypedExprKind::EnumInit { args: es, .. } => {
+                for a in es {
+                    scan_expr(a, used, tainted);
+                }
+            }
+            TypedExprKind::FieldAccess { target, .. }
+            | TypedExprKind::Unary { expr: target, .. }
+            | TypedExprKind::Try { expr: target } => {
+                scan_expr(target, used, tainted);
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                scan_expr(lhs, used, tainted);
+                scan_expr(rhs, used, tainted);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmts(
+        stmts: &[TypedStmt],
+        used: &mut HashSet<String>,
+        tainted: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                TypedStmt::Let { name, value, .. } => {
+                    tainted.insert(name.clone());
+                    scan_expr(value, used, tainted);
+                }
+                TypedStmt::Assign { target, value, .. } => {
+                    tainted.insert(target.clone());
+                    scan_expr(value, used, tainted);
+                }
+                TypedStmt::IndexAssign {
+                    target,
+                    index,
+                    value,
+                    ..
+                } => {
+                    if let TypedExprKind::Var(name) = &target.kind {
+                        used.insert(name.clone());
+                    } else {
+                        scan_expr(target, used, tainted);
+                    }
+                    scan_expr(index, used, tainted);
+                    scan_expr(value, used, tainted);
+                }
+                TypedStmt::FieldAssign { target, value, .. } => {
+                    scan_expr(target, used, tainted);
+                    scan_expr(value, used, tainted);
+                }
+                TypedStmt::Return { value, .. } => {
+                    if let Some(v) = value {
+                        scan_expr(v, used, tainted);
+                    }
+                }
+                TypedStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr(cond, used, tainted);
+                    scan_stmts(then_body, used, tainted);
+                    scan_stmts(else_body, used, tainted);
+                }
+                TypedStmt::While { cond, body, .. } => {
+                    scan_expr(cond, used, tainted);
+                    scan_stmts(body, used, tainted);
+                }
+                TypedStmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr(scrutinee, used, tainted);
+                    for a in arms {
+                        scan_stmts(&a.body, used, tainted);
+                    }
+                }
+                TypedStmt::ExprStmt { expr, .. } => scan_expr(expr, used, tainted),
+                TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            }
+        }
+    }
+
+    scan_expr(cond, &mut used, &mut tainted);
+    scan_stmts(body, &mut used, &mut tainted);
+
+    let mut result: Vec<String> = used
+        .into_iter()
+        .filter(|name| {
+            !tainted.contains(name)
+                && vars
+                    .get(name)
+                    .is_some_and(|(_, ty)| matches!(ty, Ty::List(_)))
+        })
+        .collect();
+    result.sort();
+    result
 }
 
 fn compile_fn<M: Module>(
@@ -553,6 +1263,9 @@ fn compile_fn<M: Module>(
     module: &mut M,
     builder_ctx: &mut FunctionBuilderContext,
     func_ids: &HashMap<String, (FuncId, Ty)>,
+    inlinable_fns: &HashMap<String, TypedFn>,
+    allow_inline_list: bool,
+    debug_mode: bool,
 ) -> Result<(), String> {
     let mut ctx = module.make_context();
     for (_, _, pty) in &f.params {
@@ -595,18 +1308,44 @@ fn compile_fn<M: Module>(
             contracts: &f.contracts,
             next_var,
             ret_type: f.ret_type.clone(),
+            allow_inline_list,
+            hoisted_lists: HashMap::new(),
+            inlinable_fns,
+            inline_return_bb: None,
+            inline_depth: 0,
+            current_fn_name: f.name.clone(),
+            debug_mode,
         };
+        if debug_mode {
+            let fn_lit = lowerer.emit_cstr_lit(&f.name)?;
+            let ln = lowerer.builder.ins().iconst(types::I64, f.span.line as i64);
+            lowerer.call_runtime("__mayon_dbg_enter", &[fn_lit, ln]);
+            for (pname, _, pty) in &f.params {
+                if let Some((var, _)) = lowerer.vars.get(pname).cloned() {
+                    let val = lowerer.builder.use_var(var);
+                    lowerer.emit_dbg_set_local(pname, pty, val)?;
+                }
+            }
+        }
         lowerer.emit_requires_checks()?;
         let terminated = lowerer.lower_stmts(&f.body)?;
         if !terminated {
             lowerer.release_top_scope();
+            if debug_mode {
+                lowerer.call_runtime("__mayon_dbg_exit", &[]);
+            }
             if f.ret_type == Ty::Void {
                 lowerer.builder.ins().return_(&[]);
             } else {
                 let zero = match &f.ret_type {
-                    Ty::I64 | Ty::Str | Ty::List(_) | Ty::Dict(_, _) | Ty::Struct(_) => {
-                        lowerer.builder.ins().iconst(types::I64, 0)
-                    }
+                    Ty::I64
+                    | Ty::Str
+                    | Ty::List(_)
+                    | Ty::Dict(_, _)
+                    | Ty::Struct(_)
+                    | Ty::Enum(_)
+                    | Ty::Option(_)
+                    | Ty::Result(_, _) => lowerer.builder.ins().iconst(types::I64, 0),
                     Ty::F64 => lowerer.builder.ins().f64const(0.0),
                     Ty::Bool => lowerer.builder.ins().iconst(types::I8, 0),
                     Ty::Void => unreachable!(),
@@ -638,9 +1377,47 @@ struct FnLowerer<'a, 'b, M: Module> {
     contracts: &'b [TypedContract],
     next_var: u32,
     ret_type: Ty,
+    allow_inline_list: bool,
+    hoisted_lists: HashMap<String, (Value, Value)>, // list_var -> (data_ptr, len)
+    inlinable_fns: &'b HashMap<String, TypedFn>,
+    inline_return_bb: Option<Block>,
+    inline_depth: usize,
+    current_fn_name: String,
+    debug_mode: bool,
 }
 
 impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
+    fn emit_cstr_lit(&mut self, s: &str) -> Result<Value, String> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        let mut data_desc = DataDescription::new();
+        data_desc.define(bytes.into_boxed_slice());
+        let data_id = self
+            .module
+            .declare_anonymous_data(false, false)
+            .map_err(|e| e.to_string())?;
+        self.module
+            .define_data(data_id, &data_desc)
+            .map_err(|e| e.to_string())?;
+        let gv = self.module.declare_data_in_func(data_id, self.builder.func);
+        let ptr_ty = self.module.target_config().pointer_type();
+        Ok(self.builder.ins().global_value(ptr_ty, gv))
+    }
+
+    fn emit_dbg_set_local(&mut self, name: &str, ty: &Ty, val: Value) -> Result<(), String> {
+        let tag = match ty {
+            Ty::I64 => 0i64,
+            Ty::F64 => 1i64,
+            Ty::Bool => 2i64,
+            Ty::Str => 3i64,
+            _ => 4i64,
+        };
+        let name_ptr = self.emit_cstr_lit(name)?;
+        let tag_val = self.builder.ins().iconst(types::I64, tag);
+        let packed = self.pack_to_i64(val, ty);
+        self.call_runtime("__mayon_dbg_set_local", &[name_ptr, tag_val, packed]);
+        Ok(())
+    }
     fn call_runtime(&mut self, name: &str, args: &[Value]) -> Option<Value> {
         let (fid, ret_ty) = self.func_ids.get(name).expect("runtime fn declared").clone();
         let callee = self.module.declare_func_in_func(fid, self.builder.func);
@@ -670,8 +1447,11 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
     fn drop_fn_name_for(ty: &Ty) -> Option<&'static str> {
         match ty {
+            Ty::Str => Some("__mayon_str_free"),
             Ty::List(_) => Some("__mayon_list_free"),
-            Ty::Struct(_) => Some("__mayon_struct_free"),
+            Ty::Struct(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _) => {
+                Some("__mayon_struct_free")
+            }
             Ty::Dict(_, _) => Some("__mayon_dict_free"),
             _ => None,
         }
@@ -686,13 +1466,16 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
     fn retain_val(&mut self, val: Value, ty: &Ty) {
         match ty {
+            Ty::Str => {
+                self.call_runtime("__mayon_str_retain", &[val]);
+            }
             Ty::List(_) => {
                 self.call_runtime("__mayon_list_retain", &[val]);
             }
             Ty::Dict(_, _) => {
                 self.call_runtime("__mayon_dict_retain", &[val]);
             }
-            Ty::Struct(_) => {
+            Ty::Struct(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _) => {
                 self.call_runtime("__mayon_struct_retain", &[val]);
             }
             _ => {}
@@ -701,13 +1484,16 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
     fn release_val(&mut self, val: Value, ty: &Ty) {
         match ty {
+            Ty::Str => {
+                self.call_runtime("__mayon_str_free", &[val]);
+            }
             Ty::List(_) => {
                 self.call_runtime("__mayon_list_free", &[val]);
             }
             Ty::Dict(_, _) => {
                 self.call_runtime("__mayon_dict_free", &[val]);
             }
-            Ty::Struct(_) => {
+            Ty::Struct(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _) => {
                 self.call_runtime("__mayon_struct_free", &[val]);
             }
             _ => {}
@@ -746,9 +1532,12 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
         }
     }
 
-    fn take_temp(&mut self, val: Value) {
+    fn take_temp(&mut self, val: Value) -> bool {
         if let Some(pos) = self.temp_allocs.iter().rposition(|(v, _)| *v == val) {
             self.temp_allocs.remove(pos);
+            true
+        } else {
+            false
         }
     }
 
@@ -759,7 +1548,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
         }
     }
 
-    fn emit_contract_guard(&mut self, cond_val: Value, kind: i64) {
+    fn emit_contract_guard(&mut self, cond_val: Value, kind: i64, line: i64, col: i64) {
         let ok_bb = self.builder.create_block();
         let fail_bb = self.builder.create_block();
         self.builder.ins().brif(cond_val, ok_bb, &[], fail_bb, &[]);
@@ -767,7 +1556,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
         self.builder.switch_to_block(fail_bb);
         self.builder.seal_block(fail_bb);
         let k = self.builder.ins().iconst(types::I64, kind);
-        self.call_runtime("__mayon_panic_contract", &[k]);
+        let line_val = self.builder.ins().iconst(types::I64, line);
+        let col_val = self.builder.ins().iconst(types::I64, col);
+        self.call_runtime("__mayon_panic_contract_at", &[k, line_val, col_val]);
         self.builder.ins().trap(TrapCode::INTEGER_DIVISION_BY_ZERO);
 
         self.builder.switch_to_block(ok_bb);
@@ -775,30 +1566,30 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
     }
 
     fn emit_requires_checks(&mut self) -> Result<(), String> {
-        let reqs: Vec<TypedExpr> = self
+        let reqs: Vec<(TypedExpr, i64, i64)> = self
             .contracts
             .iter()
             .filter_map(|c| match c {
-                TypedContract::Requires(e, _) => Some(e.clone()),
+                TypedContract::Requires(e, s) => Some((e.clone(), s.line as i64, s.col as i64)),
                 _ => None,
             })
             .collect();
-        for req in reqs {
+        for (req, line, col) in reqs {
             let cval = self
                 .lower_expr(&req)?
                 .ok_or_else(|| "requires contract produced no value".to_string())?;
             self.release_temps();
-            self.emit_contract_guard(cval, 0);
+            self.emit_contract_guard(cval, 0, line, col);
         }
         Ok(())
     }
 
     fn emit_ensures_checks(&mut self, ret_val: Value, ret_ty: &Ty) -> Result<(), String> {
-        let ensures: Vec<TypedExpr> = self
+        let ensures: Vec<(TypedExpr, i64, i64)> = self
             .contracts
             .iter()
             .filter_map(|c| match c {
-                TypedContract::Ensures(e, _) => Some(e.clone()),
+                TypedContract::Ensures(e, s) => Some((e.clone(), s.line as i64, s.col as i64)),
                 _ => None,
             })
             .collect();
@@ -811,12 +1602,12 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             self.builder.declare_var(res_var, ct);
             self.builder.def_var(res_var, ret_val);
             let prev = self.vars.insert("result".to_string(), (res_var, ret_ty.clone()));
-            for ens in ensures {
+            for (ens, line, col) in ensures {
                 let cval = self
                     .lower_expr(&ens)?
                     .ok_or_else(|| "ensures contract produced no value".to_string())?;
                 self.release_temps();
-                self.emit_contract_guard(cval, 1);
+                self.emit_contract_guard(cval, 1, line, col);
             }
             if let Some(old) = prev {
                 self.vars.insert("result".to_string(), old);
@@ -837,6 +1628,24 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
     }
 
     fn lower_stmt(&mut self, stmt: &TypedStmt) -> Result<bool, String> {
+        if self.debug_mode {
+            let span = match stmt {
+                TypedStmt::Let { span, .. }
+                | TypedStmt::Assign { span, .. }
+                | TypedStmt::FieldAssign { span, .. }
+                | TypedStmt::IndexAssign { span, .. }
+                | TypedStmt::Break(span)
+                | TypedStmt::Continue(span)
+                | TypedStmt::Return { span, .. }
+                | TypedStmt::If { span, .. }
+                | TypedStmt::While { span, .. }
+                | TypedStmt::Match { span, .. }
+                | TypedStmt::ExprStmt { span, .. } => *span,
+            };
+            let ln = self.builder.ins().iconst(types::I64, span.line as i64);
+            let cl = self.builder.ins().iconst(types::I64, span.col as i64);
+            self.call_runtime("__mayon_dbg_step", &[ln, cl]);
+        }
         match stmt {
             TypedStmt::Let {
                 name, ty, value, ..
@@ -844,12 +1653,8 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 let val = self.lower_expr(value)?;
                 if let Some(ct) = cl_type(ty) {
                     if let Some(v) = val {
-                        if is_heap_ty(ty) {
-                            if matches!(value.kind, TypedExprKind::Var(_)) {
-                                self.retain_val(v, ty);
-                            } else {
-                                self.take_temp(v);
-                            }
+                        if is_heap_ty(ty) && !self.take_temp(v) {
+                            self.retain_val(v, ty);
                         }
                     }
                     self.release_temps();
@@ -873,6 +1678,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     };
                     if let Some(v) = val {
                         self.builder.def_var(var, v);
+                        if self.debug_mode {
+                            self.emit_dbg_set_local(name, ty, v)?;
+                        }
                     }
                 } else {
                     self.release_temps();
@@ -882,12 +1690,8 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             TypedStmt::Assign { target, value, .. } => {
                 let val = self.lower_expr(value)?;
                 if let (Some((var, var_ty)), Some(v)) = (self.vars.get(target).cloned(), val) {
-                    if is_heap_ty(&var_ty) {
-                        if matches!(value.kind, TypedExprKind::Var(_)) {
-                            self.retain_val(v, &var_ty);
-                        } else {
-                            self.take_temp(v);
-                        }
+                    if is_heap_ty(&var_ty) && !self.take_temp(v) {
+                        self.retain_val(v, &var_ty);
                     }
                     self.release_temps();
                     if is_heap_ty(&var_ty) {
@@ -895,30 +1699,45 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         self.release_val(old_handle, &var_ty);
                     }
                     self.builder.def_var(var, v);
+                    if self.debug_mode {
+                        self.emit_dbg_set_local(target, &var_ty, v)?;
+                    }
                 } else {
                     self.release_temps();
                 }
                 Ok(false)
             }
             TypedStmt::Return { value, .. } => {
+                if let Some(exit_bb) = self.inline_return_bb {
+                    let expr = value
+                        .as_ref()
+                        .ok_or_else(|| "void return in inlined fn".to_string())?;
+                    let v = self
+                        .lower_expr(expr)?
+                        .ok_or_else(|| "void expression in inlined return".to_string())?;
+                    self.builder.ins().jump(exit_bb, &[v]);
+                    return Ok(true);
+                }
                 if let Some(expr) = value {
                     let v = self
                         .lower_expr(expr)?
                         .ok_or_else(|| "void expression in return".to_string())?;
-                    if is_heap_ty(&expr.ty) {
-                        if matches!(expr.kind, TypedExprKind::Var(_)) {
-                            self.retain_val(v, &expr.ty);
-                        } else {
-                            self.take_temp(v);
-                        }
+                    if is_heap_ty(&expr.ty) && !self.take_temp(v) {
+                        self.retain_val(v, &expr.ty);
                     }
                     self.release_temps();
                     self.emit_ensures_checks(v, &expr.ty)?;
                     self.release_all_scopes();
+                    if self.debug_mode {
+                        self.call_runtime("__mayon_dbg_exit", &[]);
+                    }
                     self.builder.ins().return_(&[v]);
                 } else if self.ret_type == Ty::Void {
                     self.release_temps();
                     self.release_all_scopes();
+                    if self.debug_mode {
+                        self.call_runtime("__mayon_dbg_exit", &[]);
+                    }
                     self.builder.ins().return_(&[]);
                 } else {
                     return Err("missing return value".to_string());
@@ -969,6 +1788,22 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 Ok(then_term && else_term)
             }
             TypedStmt::While { cond, body, .. } => {
+                let mut prev_hoisted: Vec<(String, Option<(Value, Value)>)> = Vec::new();
+                if self.allow_inline_list {
+                    let hoist_names = collect_hoistable_lists(cond, body, &self.vars);
+                    let flags = MemFlags::trusted();
+                    for name in hoist_names {
+                        if !self.hoisted_lists.contains_key(&name) {
+                            let (var, _) = self.vars[&name];
+                            let handle = self.builder.use_var(var);
+                            let data_ptr = self.builder.ins().load(types::I64, flags, handle, 0);
+                            let len = self.builder.ins().load(types::I64, flags, handle, 8);
+                            let old = self.hoisted_lists.insert(name.clone(), (data_ptr, len));
+                            prev_hoisted.push((name, old));
+                        }
+                    }
+                }
+
                 let header_bb = self.builder.create_block();
                 let body_bb = self.builder.create_block();
                 let exit_bb = self.builder.create_block();
@@ -995,6 +1830,14 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     self.owned_scopes.pop();
                 }
                 self.loop_stack.pop();
+
+                for (name, old) in prev_hoisted {
+                    if let Some(v) = old {
+                        self.hoisted_lists.insert(name, v);
+                    } else {
+                        self.hoisted_lists.remove(&name);
+                    }
+                }
 
                 self.builder.seal_block(header_bb);
                 self.builder.switch_to_block(exit_bb);
@@ -1030,12 +1873,8 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 let handle = self.lower_expr(target)?.unwrap();
                 let raw = self.lower_expr(value)?.unwrap();
                 let val_i64 = self.pack_to_i64(raw, &value.ty);
-                if is_heap_ty(&value.ty) {
-                    if matches!(value.kind, TypedExprKind::Var(_)) {
-                        self.retain_val(val_i64, &value.ty);
-                    } else {
-                        self.take_temp(raw);
-                    }
+                if is_heap_ty(&value.ty) && !self.take_temp(raw) {
+                    self.retain_val(val_i64, &value.ty);
                 }
                 self.release_temps();
                 let idx = self.builder.ins().iconst(types::I64, *field_idx as i64);
@@ -1052,9 +1891,189 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 let idx = self.lower_expr(index)?.unwrap();
                 let raw = self.lower_expr(value)?.unwrap();
                 let val_i64 = self.pack_to_i64(raw, &value.ty);
+                if is_heap_ty(&value.ty) && !self.take_temp(raw) {
+                    self.retain_val(val_i64, &value.ty);
+                }
                 self.release_temps();
-                self.call_runtime("__mayon_list_set", &[handle, idx, val_i64]);
+                if self.allow_inline_list && !is_heap_ty(&value.ty) {
+                    let flags = MemFlags::trusted();
+                    let (data_ptr, len) = match &target.kind {
+                        TypedExprKind::Var(name) => {
+                            if let Some(&pair) = self.hoisted_lists.get(name) {
+                                pair
+                            } else {
+                                (
+                                    self.builder.ins().load(types::I64, flags, handle, 0),
+                                    self.builder.ins().load(types::I64, flags, handle, 8),
+                                )
+                            }
+                        }
+                        _ => (
+                            self.builder.ins().load(types::I64, flags, handle, 0),
+                            self.builder.ins().load(types::I64, flags, handle, 8),
+                        ),
+                    };
+                    let in_bounds =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, idx, len);
+                    let fast_bb = self.builder.create_block();
+                    let slow_bb = self.builder.create_block();
+                    let done_bb = self.builder.create_block();
+                    self.builder.ins().brif(in_bounds, fast_bb, &[], slow_bb, &[]);
+
+                    self.builder.switch_to_block(fast_bb);
+                    self.builder.seal_block(fast_bb);
+                    let off = self.builder.ins().ishl_imm(idx, 3);
+                    let elem_addr = self.builder.ins().iadd(data_ptr, off);
+                    self.builder.ins().store(flags, val_i64, elem_addr, 0);
+                    self.builder.ins().jump(done_bb, &[]);
+
+                    self.builder.switch_to_block(slow_bb);
+                    self.builder.seal_block(slow_bb);
+                    self.call_runtime("__mayon_list_set", &[handle, idx, val_i64]);
+                    self.builder.ins().jump(done_bb, &[]);
+
+                    self.builder.switch_to_block(done_bb);
+                    self.builder.seal_block(done_bb);
+                } else {
+                    self.call_runtime("__mayon_list_set", &[handle, idx, val_i64]);
+                }
                 Ok(false)
+            }
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                let scrut_val = self
+                    .lower_expr(scrutinee)?
+                    .ok_or_else(|| "missing match scrutinee".to_string())?;
+                if is_heap_ty(&scrutinee.ty) && !self.take_temp(scrut_val) {
+                    self.retain_val(scrut_val, &scrutinee.ty);
+                }
+                self.release_temps();
+
+                let tag_val = if matches!(
+                    scrutinee.ty,
+                    Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _)
+                ) {
+                    let slot0 = self.builder.ins().iconst(types::I64, 0);
+                    Some(self.call_runtime("__mayon_struct_get", &[scrut_val, slot0]).unwrap())
+                } else {
+                    None
+                };
+
+                let merge_bb = self.builder.create_block();
+                let mut all_terminated = true;
+
+                for (arm_idx, arm) in arms.iter().enumerate() {
+                    let is_last = arm_idx + 1 == arms.len();
+                    let arm_bb = self.builder.create_block();
+                    let next_bb = if !is_last && !matches!(arm.pattern, TypedPattern::Wildcard) {
+                        Some(self.builder.create_block())
+                    } else {
+                        None
+                    };
+
+                    if let Some(next_bb) = next_bb {
+                        let cond = match &arm.pattern {
+                            TypedPattern::Wildcard => unreachable!(),
+                            TypedPattern::Int(v) => self.builder.ins().icmp_imm(IntCC::Equal, scrut_val, *v),
+                            TypedPattern::Bool(b) => {
+                                let target = if *b { 1i64 } else { 0i64 };
+                                self.builder.ins().icmp_imm(IntCC::Equal, scrut_val, target)
+                            }
+                            TypedPattern::Str(s) => {
+                                let mut bytes = s.as_bytes().to_vec();
+                                bytes.push(0);
+                                let mut data_desc = DataDescription::new();
+                                data_desc.define(bytes.into_boxed_slice());
+                                let data_id = self
+                                    .module
+                                    .declare_anonymous_data(false, false)
+                                    .map_err(|e| e.to_string())?;
+                                self.module
+                                    .define_data(data_id, &data_desc)
+                                    .map_err(|e| e.to_string())?;
+                                let gv = self.module.declare_data_in_func(data_id, self.builder.func);
+                                let ptr_ty = self.module.target_config().pointer_type();
+                                let lit_ptr = self.builder.ins().global_value(ptr_ty, gv);
+                                self.call_runtime("__mayon_str_eq", &[scrut_val, lit_ptr]).unwrap()
+                            }
+                            TypedPattern::Variant { tag, .. } => {
+                                let tv = tag_val.expect("variant match requires enum/Option/Result");
+                                self.builder.ins().icmp_imm(IntCC::Equal, tv, *tag as i64)
+                            }
+                        };
+                        self.builder.ins().brif(cond, arm_bb, &[], next_bb, &[]);
+                    } else {
+                        self.builder.ins().jump(arm_bb, &[]);
+                    }
+
+                    self.builder.switch_to_block(arm_bb);
+                    self.builder.seal_block(arm_bb);
+                    self.owned_scopes.push(Vec::new());
+
+                    let mut saved_vars: Vec<(String, Option<(Variable, Ty)>)> = Vec::new();
+                    if let TypedPattern::Variant { bindings, .. } = &arm.pattern {
+                        for (i, (bname, bty)) in bindings.iter().enumerate() {
+                            if bname == "_" {
+                                continue;
+                            }
+                            let slot = self.builder.ins().iconst(types::I64, (i + 1) as i64);
+                            let raw_i64 = self
+                                .call_runtime("__mayon_struct_get", &[scrut_val, slot])
+                                .unwrap();
+                            let val = self.unpack_from_i64(raw_i64, bty);
+                            if is_heap_ty(bty) {
+                                self.retain_val(val, bty);
+                            }
+                            if let Some(ct) = cl_type(bty) {
+                                let var = Variable::from_u32(self.next_var);
+                                self.next_var += 1;
+                                self.builder.declare_var(var, ct);
+                                self.builder.def_var(var, val);
+                                let prev = self.vars.insert(bname.clone(), (var, bty.clone()));
+                                saved_vars.push((bname.clone(), prev));
+                                if is_heap_ty(bty) {
+                                    self.owned_scopes.last_mut().unwrap().push((var, bty.clone()));
+                                }
+                            }
+                        }
+                    }
+
+                    let arm_term = self.lower_stmts(&arm.body)?;
+                    for (bname, prev) in saved_vars.into_iter().rev() {
+                        if let Some(p) = prev {
+                            self.vars.insert(bname, p);
+                        } else {
+                            self.vars.remove(&bname);
+                        }
+                    }
+
+                    if !arm_term {
+                        all_terminated = false;
+                        self.release_top_scope();
+                        self.builder.ins().jump(merge_bb, &[]);
+                    } else {
+                        self.owned_scopes.pop();
+                    }
+
+                    if let Some(next_bb) = next_bb {
+                        self.builder.switch_to_block(next_bb);
+                        self.builder.seal_block(next_bb);
+                    } else {
+                        break;
+                    }
+                }
+
+                self.builder.switch_to_block(merge_bb);
+                self.builder.seal_block(merge_bb);
+                if all_terminated {
+                    self.builder.ins().trap(TrapCode::unwrap_user(1));
+                } else if is_heap_ty(&scrutinee.ty) {
+                    self.release_val(scrut_val, &scrutinee.ty);
+                }
+                Ok(all_terminated)
             }
             TypedStmt::ExprStmt { expr, .. } => {
                 let _ = self.lower_expr(expr)?;
@@ -1117,12 +2136,62 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             } => {
                 let t = self.lower_expr(target)?.unwrap();
                 let idx = self.lower_expr(index)?.unwrap();
-                let fn_name = if *bounds_checked {
-                    "__mayon_list_get"
+                let raw = if self.allow_inline_list {
+                    let flags = MemFlags::trusted();
+                    let hoisted = match &target.kind {
+                        TypedExprKind::Var(name) => self.hoisted_lists.get(name).copied(),
+                        _ => None,
+                    };
+                    if !*bounds_checked {
+                        let data_ptr = match hoisted {
+                            Some((p, _)) => p,
+                            None => self.builder.ins().load(types::I64, flags, t, 0),
+                        };
+                        let off = self.builder.ins().ishl_imm(idx, 3);
+                        let elem_addr = self.builder.ins().iadd(data_ptr, off);
+                        self.builder.ins().load(types::I64, flags, elem_addr, 0)
+                    } else {
+                        let (data_ptr, len) = match hoisted {
+                            Some(pair) => pair,
+                            None => (
+                                self.builder.ins().load(types::I64, flags, t, 0),
+                                self.builder.ins().load(types::I64, flags, t, 8),
+                            ),
+                        };
+                        let in_bounds =
+                            self.builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThan, idx, len);
+                        let fast_bb = self.builder.create_block();
+                        let slow_bb = self.builder.create_block();
+                        let done_bb = self.builder.create_block();
+                        self.builder.append_block_param(done_bb, types::I64);
+                        self.builder.ins().brif(in_bounds, fast_bb, &[], slow_bb, &[]);
+
+                        self.builder.switch_to_block(fast_bb);
+                        self.builder.seal_block(fast_bb);
+                        let off = self.builder.ins().ishl_imm(idx, 3);
+                        let elem_addr = self.builder.ins().iadd(data_ptr, off);
+                        let v_fast = self.builder.ins().load(types::I64, flags, elem_addr, 0);
+                        self.builder.ins().jump(done_bb, &[v_fast]);
+
+                        self.builder.switch_to_block(slow_bb);
+                        self.builder.seal_block(slow_bb);
+                        let v_slow = self.call_runtime("__mayon_list_get", &[t, idx]).unwrap();
+                        self.builder.ins().jump(done_bb, &[v_slow]);
+
+                        self.builder.switch_to_block(done_bb);
+                        self.builder.seal_block(done_bb);
+                        self.builder.block_params(done_bb)[0]
+                    }
                 } else {
-                    "__mayon_list_get_unchecked"
+                    let fn_name = if *bounds_checked {
+                        "__mayon_list_get"
+                    } else {
+                        "__mayon_list_get_unchecked"
+                    };
+                    self.call_runtime(fn_name, &[t, idx]).unwrap()
                 };
-                let raw = self.call_runtime(fn_name, &[t, idx]).unwrap();
                 Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
             }
             TypedExprKind::MethodCall {
@@ -1132,7 +2201,22 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             } => {
                 let t = self.lower_expr(target)?.unwrap();
                 match (&target.ty, method.as_str()) {
-                    (Ty::List(_), "len") => Ok(self.call_runtime("__mayon_list_len", &[t])),
+                    (Ty::List(_), "len") => {
+                        if self.allow_inline_list {
+                            if let TypedExprKind::Var(name) = &target.kind {
+                                if let Some(&(_, len)) = self.hoisted_lists.get(name) {
+                                    return Ok(Some(len));
+                                }
+                            }
+                            let len = self
+                                .builder
+                                .ins()
+                                .load(types::I64, MemFlags::trusted(), t, 8);
+                            Ok(Some(len))
+                        } else {
+                            Ok(self.call_runtime("__mayon_list_len", &[t]))
+                        }
+                    }
                     (Ty::List(_), "push") => {
                         let raw = self.lower_expr(&args[0])?.unwrap();
                         self.retain_val(raw, &args[0].ty);
@@ -1145,6 +2229,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         let k = self.lower_expr(&args[0])?.unwrap();
                         let raw_v = self.lower_expr(&args[1])?.unwrap();
                         let packed_v = self.pack_to_i64(raw_v, &args[1].ty);
+                        if is_heap_ty(&args[1].ty) && !self.take_temp(raw_v) {
+                            self.retain_val(packed_v, &args[1].ty);
+                        }
                         self.call_runtime("__mayon_dict_set", &[t, k, packed_v]);
                         Ok(None)
                     }
@@ -1158,6 +2245,56 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         Ok(self.call_runtime("__mayon_dict_has", &[t, k]))
                     }
                     (Ty::Str, "len") => Ok(self.call_runtime("__mayon_str_len", &[t])),
+                    (Ty::Option(_), "is_some") => {
+                        let slot0 = self.builder.ins().iconst(types::I64, 0);
+                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 1)))
+                    }
+                    (Ty::Option(_), "is_none") => {
+                        let slot0 = self.builder.ins().iconst(types::I64, 0);
+                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 0)))
+                    }
+                    (Ty::Result(_, _), "is_ok") => {
+                        let slot0 = self.builder.ins().iconst(types::I64, 0);
+                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 0)))
+                    }
+                    (Ty::Result(_, _), "is_err") => {
+                        let slot0 = self.builder.ins().iconst(types::I64, 0);
+                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 1)))
+                    }
+                    (Ty::Option(_), "unwrap_or") | (Ty::Result(_, _), "unwrap_or") => {
+                        let ok_tag = if matches!(target.ty, Ty::Option(_)) { 1i64 } else { 0i64 };
+                        let slot0 = self.builder.ins().iconst(types::I64, 0);
+                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let is_ok = self.builder.ins().icmp_imm(IntCC::Equal, tag, ok_tag);
+
+                        let ok_bb = self.builder.create_block();
+                        let fallback_bb = self.builder.create_block();
+                        let merge_bb = self.builder.create_block();
+                        let res_cl_ty = cl_type(&expr.ty).unwrap_or(types::I64);
+                        self.builder.append_block_param(merge_bb, res_cl_ty);
+
+                        self.builder.ins().brif(is_ok, ok_bb, &[], fallback_bb, &[]);
+
+                        self.builder.switch_to_block(ok_bb);
+                        self.builder.seal_block(ok_bb);
+                        let slot1 = self.builder.ins().iconst(types::I64, 1);
+                        let raw = self.call_runtime("__mayon_struct_get", &[t, slot1]).unwrap();
+                        let ok_val = self.unpack_from_i64(raw, &expr.ty);
+                        self.builder.ins().jump(merge_bb, &[ok_val]);
+
+                        self.builder.switch_to_block(fallback_bb);
+                        self.builder.seal_block(fallback_bb);
+                        let def_val = self.lower_expr(&args[0])?.unwrap();
+                        self.builder.ins().jump(merge_bb, &[def_val]);
+
+                        self.builder.switch_to_block(merge_bb);
+                        self.builder.seal_block(merge_bb);
+                        Ok(Some(self.builder.block_params(merge_bb)[0]))
+                    }
                     (_, other) => Err(format!("unsupported method '{}' in codegen", other)),
                 }
             }
@@ -1179,6 +2316,67 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 }
                 self.temp_allocs.push((handle, expr.ty.clone()));
                 Ok(Some(handle))
+            }
+            TypedExprKind::EnumInit { tag, args } => {
+                let nf = self.builder.ins().iconst(types::I64, (1 + args.len()) as i64);
+                let handle = self.call_runtime("__mayon_struct_new", &[nf]).unwrap();
+                let slot0 = self.builder.ins().iconst(types::I64, 0);
+                let tag_val = self.builder.ins().iconst(types::I64, *tag as i64);
+                self.call_runtime("__mayon_struct_set", &[handle, slot0, tag_val]);
+                for (i, arg) in args.iter().enumerate() {
+                    let raw = self.lower_expr(arg)?.unwrap();
+                    self.retain_val(raw, &arg.ty);
+                    let val_i64 = self.pack_to_i64(raw, &arg.ty);
+                    let idx = self.builder.ins().iconst(types::I64, (i + 1) as i64);
+                    if let Some(drop_addr) = self.drop_fn_addr_for(&arg.ty) {
+                        self.call_runtime(
+                            "__mayon_struct_set_field_drop",
+                            &[handle, idx, drop_addr],
+                        );
+                    }
+                    self.call_runtime("__mayon_struct_set", &[handle, idx, val_i64]);
+                }
+                self.temp_allocs.push((handle, expr.ty.clone()));
+                Ok(Some(handle))
+            }
+            TypedExprKind::Try { expr: inner } => {
+                let handle = self.lower_expr(inner)?.unwrap();
+                let ok_tag = if matches!(inner.ty, Ty::Option(_)) { 1i64 } else { 0i64 };
+                let slot0 = self.builder.ins().iconst(types::I64, 0);
+                let tag = self.call_runtime("__mayon_struct_get", &[handle, slot0]).unwrap();
+                let is_ok = self.builder.ins().icmp_imm(IntCC::Equal, tag, ok_tag);
+
+                let ok_bb = self.builder.create_block();
+                let early_ret_bb = self.builder.create_block();
+                self.builder.ins().brif(is_ok, ok_bb, &[], early_ret_bb, &[]);
+
+                self.builder.switch_to_block(early_ret_bb);
+                self.builder.seal_block(early_ret_bb);
+                if matches!(inner.ty, Ty::Option(_)) {
+                    self.retain_val(handle, &inner.ty);
+                    let temps = self.temp_allocs.clone();
+                    for (tv, tty) in temps.into_iter().rev() {
+                        self.release_val(tv, &tty);
+                    }
+                    self.release_all_scopes();
+                    self.builder.ins().return_(&[handle]);
+                } else {
+                    // For Result[T, E], construct Err(e) with the function's Result return type
+                    // (same tag=1 and slot 1 payload layout, just a fresh handle or retained handle).
+                    self.retain_val(handle, &inner.ty);
+                    let temps = self.temp_allocs.clone();
+                    for (tv, tty) in temps.into_iter().rev() {
+                        self.release_val(tv, &tty);
+                    }
+                    self.release_all_scopes();
+                    self.builder.ins().return_(&[handle]);
+                }
+
+                self.builder.switch_to_block(ok_bb);
+                self.builder.seal_block(ok_bb);
+                let slot1 = self.builder.ins().iconst(types::I64, 1);
+                let raw = self.call_runtime("__mayon_struct_get", &[handle, slot1]).unwrap();
+                Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
             }
             TypedExprKind::FieldAccess {
                 target, field_idx, ..
@@ -1254,7 +2452,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
                             self.builder.switch_to_block(trap_bb);
                             self.builder.seal_block(trap_bb);
-                            self.call_runtime("__mayon_panic_div_zero", &[]);
+                            let line = self.builder.ins().iconst(types::I64, expr.span.line as i64);
+                            let col = self.builder.ins().iconst(types::I64, expr.span.col as i64);
+                            self.call_runtime("__mayon_panic_div_zero_at", &[line, col]);
                             self.builder.ins().trap(TrapCode::INTEGER_DIVISION_BY_ZERO);
 
                             self.builder.switch_to_block(ok_bb);
@@ -1292,7 +2492,11 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         _ => return Err(format!("unsupported bool op {:?}", op)),
                     },
                     Ty::Str => match op {
-                        BinOp::Add => self.call_runtime("__mayon_str_concat", &[l, r]).unwrap(),
+                        BinOp::Add => {
+                            let res = self.call_runtime("__mayon_str_concat", &[l, r]).unwrap();
+                            self.temp_allocs.push((res, Ty::Str));
+                            res
+                        }
                         BinOp::Eq => self.call_runtime("__mayon_str_eq", &[l, r]).unwrap(),
                         BinOp::Ne => {
                             let eq = self.call_runtime("__mayon_str_eq", &[l, r]).unwrap();
@@ -1305,6 +2509,55 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 Ok(Some(res))
             }
             TypedExprKind::Call { callee, args } => {
+                if self.inline_depth < 2 && callee != &self.current_fn_name {
+                    if let Some(callee_fn) = self.inlinable_fns.get(callee) {
+                        let mut arg_vals = Vec::with_capacity(args.len());
+                        for a in args {
+                            arg_vals.push(self.lower_expr(a)?.unwrap());
+                        }
+                        let mut callee_vars: HashMap<String, (Variable, Ty)> = HashMap::new();
+                        for ((pname, _, pty), val) in callee_fn.params.iter().zip(arg_vals) {
+                            let ct = cl_type(pty).unwrap();
+                            let v = Variable::from_u32(self.next_var);
+                            self.next_var += 1;
+                            self.builder.declare_var(v, ct);
+                            self.builder.def_var(v, val);
+                            callee_vars.insert(pname.clone(), (v, pty.clone()));
+                        }
+                        let ret_ct = cl_type(&callee_fn.ret_type).unwrap();
+                        let exit_bb = self.builder.create_block();
+                        self.builder.append_block_param(exit_bb, ret_ct);
+
+                        let saved_vars = std::mem::replace(&mut self.vars, callee_vars);
+                        let saved_ret_bb = self.inline_return_bb.replace(exit_bb);
+                        let saved_ret_ty = std::mem::replace(&mut self.ret_type, callee_fn.ret_type.clone());
+                        let saved_fn_name = std::mem::replace(&mut self.current_fn_name, callee_fn.name.clone());
+                        let saved_hoisted = std::mem::take(&mut self.hoisted_lists);
+                        self.inline_depth += 1;
+
+                        let terminated = self.lower_stmts(&callee_fn.body)?;
+                        if !terminated {
+                            let zero = match &callee_fn.ret_type {
+                                Ty::I64 => self.builder.ins().iconst(types::I64, 0),
+                                Ty::F64 => self.builder.ins().f64const(0.0),
+                                Ty::Bool => self.builder.ins().iconst(types::I8, 0),
+                                _ => unreachable!(),
+                            };
+                            self.builder.ins().jump(exit_bb, &[zero]);
+                        }
+
+                        self.inline_depth -= 1;
+                        self.vars = saved_vars;
+                        self.inline_return_bb = saved_ret_bb;
+                        self.ret_type = saved_ret_ty;
+                        self.current_fn_name = saved_fn_name;
+                        self.hoisted_lists = saved_hoisted;
+
+                        self.builder.switch_to_block(exit_bb);
+                        self.builder.seal_block(exit_bb);
+                        return Ok(Some(self.builder.block_params(exit_bb)[0]));
+                    }
+                }
                 let (fid, ret_ty) = self
                     .func_ids
                     .get(callee)
@@ -1323,10 +2576,29 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 } else {
                     let res = self.builder.inst_results(call)[0];
                     if is_heap_ty(&expr.ty) {
+                        if let Ty::Dict(_, val_ty) = &expr.ty {
+                            if callee == "dict_new" {
+                                if let Some(drop_addr) = self.drop_fn_addr_for(val_ty) {
+                                    self.call_runtime(
+                                        "__mayon_dict_set_val_drop",
+                                        &[res, drop_addr],
+                                    );
+                                }
+                            }
+                        }
                         self.temp_allocs.push((res, expr.ty.clone()));
                     }
                     Ok(Some(res))
                 }
+            }
+            TypedExprKind::FuncAddr(name) => {
+                let (fid, _) = self
+                    .func_ids
+                    .get(name)
+                    .ok_or_else(|| format!("unknown function '{}' for func_addr", name))?
+                    .clone();
+                let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                Ok(Some(self.builder.ins().func_addr(types::I64, fref)))
             }
         }
     }
@@ -1692,5 +2964,329 @@ def main() -> int:
     return add_pos(x, y)
 ";
         assert_eq!(run_src(src), 35);
+    }
+
+    #[test]
+    fn test_jit_multithreading_and_channels() {
+        let src = "\
+def worker_square(x: int) -> int:
+    return x * x
+
+def worker_inc(atom: int) -> int:
+    for i in 0..500:
+        atomic_add(atom, 1)
+    return 1
+
+def main() -> int:
+    let cores = cpu_count()
+    if cores < 1:
+        return -1
+
+    let t1 = thread_spawn(worker_square, 6)
+    let t2 = thread_spawn(worker_square, 7)
+    let sq_sum = thread_join(t1) + thread_join(t2)
+
+    let atom = atomic_new(0)
+    let w1 = thread_spawn(worker_inc, atom)
+    let w2 = thread_spawn(worker_inc, atom)
+    thread_join(w1)
+    thread_join(w2)
+    let total = atomic_load(atom)
+    atomic_free(atom)
+
+    let ch = chan_new()
+    chan_send(ch, sq_sum)
+    chan_send(ch, total)
+    let out = chan_recv(ch) + chan_recv(ch)
+    chan_free(ch)
+    return out
+";
+        assert_eq!(run_src(src), 1085);
+    }
+
+    #[test]
+    fn test_jit_multiprocessing_spawn_wait() {
+        let src = "\
+def main() -> int:
+    let p = proc_spawn(\"echo mayon_mp_jit\")
+    if p == 0:
+        return -1
+    let pid = proc_pid(p)
+    let code = proc_wait(p)
+    if pid > 0 and code == 0:
+        return 100
+    return -2
+";
+        assert_eq!(run_src(src), 100);
+    }
+
+    #[test]
+    fn test_jit_const_enum_and_match() {
+        let src = "\
+const BASE: int = 10
+const DOUBLE_BASE = BASE * 2
+
+enum Shape:
+    Point
+    Circle(int)
+    Rect(int, int)
+
+def score(s: Shape) -> int:
+    match s:
+        case Shape.Point:
+            return 1
+        case Shape.Circle(r):
+            return r * 3
+        case Shape.Rect(w, h):
+            return w * h
+
+def classify(tag: str) -> int:
+    match tag:
+        case \"ok\":
+            return 200
+        case _:
+            return 404
+
+def main() -> int:
+    let a = score(Shape.Point)
+    let b = score(Shape.Circle(4))
+    let c = score(Shape.Rect(5, 6))
+    let d = classify(\"ok\")
+    let e = classify(\"miss\")
+    return DOUBLE_BASE + a + b + c + d + e
+";
+        // 20 + 1 + 12 + 30 + 200 + 404 = 667
+        assert_eq!(run_src(src), 667);
+    }
+
+    #[test]
+    fn test_jit_option_result_and_try() {
+        let src = "\
+def find_even(n: int) -> Option[int]:
+    if n % 2 == 0:
+        return Some(n)
+    return None
+
+def add_evens(a: int, b: int) -> Option[int]:
+    let x = find_even(a)?
+    let y = find_even(b)?
+    return Some(x + y)
+
+def safe_div(a: int, b: int) -> Result[int, str]:
+    if b == 0:
+        return Err(\"div0\")
+    return Ok(a / b)
+
+def div_chain(a: int, b: int) -> Result[int, str]:
+    let q = safe_div(a, b)?
+    return Ok(q + 5)
+
+def main() -> int:
+    let o1 = add_evens(4, 6)
+    let o2 = add_evens(4, 5)
+    let v1 = o1.unwrap_or(-1)
+    let v2 = o2.unwrap_or(99)
+    let mut flags = 0
+    if o1.is_some() and o2.is_none():
+        flags = 10
+
+    let r1 = div_chain(20, 4)
+    let r2 = div_chain(20, 0)
+    let mut rsum = 0
+    match r1:
+        case Ok(v):
+            rsum += v
+        case Err(_):
+            rsum += 1000
+    if r2.is_err():
+        rsum += r2.unwrap_or(7)
+    return v1 + v2 + flags + rsum
+";
+        // 10 + 99 + 10 + (5 + 5) + 7 = 136
+        assert_eq!(run_src(src), 136);
+    }
+
+    #[test]
+    fn test_jit_per_scope_string_reclamation_no_leak() {
+        let src = "\
+def main() -> int:
+    let mut i = 0
+    let mut acc = 0
+    while i < 5000:
+        let s = \"hello \" + \"world\"
+        acc += s.len()
+        i += 1
+    return acc
+";
+        assert_eq!(run_src(src), 55000);
+    }
+
+    #[test]
+    fn test_aot_object_emission_with_tier1_and_tier2_symbols() {
+        let src = "\
+const FACTOR: int = 2
+
+def safe_div(a: int, b: int) -> Result[int, str]:
+    requires b >= 0
+    if b == 0:
+        return Err(\"zero\")
+    return Ok(a / b)
+
+def main() -> int:
+    let msg = \"ok-\" + \"aot\"
+    let r = safe_div(10, FACTOR)
+    if r.is_ok() and msg.len() > 0:
+        return r.unwrap_or(0)
+    return 0
+";
+        let tokens = tokenize(src).unwrap();
+        let ast = parse(&tokens).unwrap();
+        let hir = lower(&ast);
+        let typed = check(&hir).unwrap();
+        let out_path = std::env::temp_dir().join("mayon_tier2_aot_test.o");
+        emit_executable_object(&typed, &out_path).unwrap();
+        assert!(fs::metadata(&out_path).unwrap().len() > 0);
+        let _ = fs::remove_file(&out_path);
+
+        let c_entry_path = std::env::temp_dir().join("mayon_tier3_c_entry_test.o");
+        emit_executable_object_with_entry(&typed, &c_entry_path, true).unwrap();
+        assert!(fs::metadata(&c_entry_path).unwrap().len() > 0);
+        let _ = fs::remove_file(&c_entry_path);
+    }
+
+    #[test]
+    fn test_jit_json_and_tcp_roundtrip() {
+        let src = "\
+def main() -> int:
+    let obj = json_obj_new()
+    json_obj_set_str(obj, \"service\", \"mayon-api\")
+    json_obj_set_int(obj, \"workers\", 4)
+    json_obj_set_bool(obj, \"ready\", true)
+    let raw = json_stringify(obj)
+    json_free(obj)
+
+    let valid = json_is_valid(raw)
+    let parsed = json_parse(raw)
+    let workers = json_get_int(parsed, \"workers\")
+    let svc = json_get_str(parsed, \"service\")
+    let mut ok = 0
+    if valid and json_get_bool(parsed, \"ready\") and svc == \"mayon-api\":
+        ok = workers
+    json_free(parsed)
+
+    let listener = net_tcp_listen(\"127.0.0.1:0\")
+    let port = net_tcp_local_port(listener)
+    net_tcp_listener_close(listener)
+    if port > 0:
+        return ok + 100
+    return -1
+";
+        assert_eq!(run_src(src), 104);
+    }
+
+    #[test]
+    fn test_jit_stdlib_import_io_and_os() {
+        let src = "\
+import io
+import os
+
+def main() -> int:
+    let dir = \"target/mayon_phase1_jit_dir/nested\"
+    if not os.makedirs(dir):
+        return -1
+    let p = os.path_join(dir, \"notes.txt\")
+    let f = io.open(p, \"w\")
+    if f == 0:
+        return -2
+    io.write(f, \"line1\\nline2\\n\")
+    io.flush(f)
+    io.close(f)
+
+    let fr = io.open(p, \"r\")
+    let first = io.readline(fr)
+    io.seek(fr, 0)
+    let lines = io.readlines(fr)
+    io.close(fr)
+
+    let mut res = -3
+    if first == \"line1\" and lines.len() == 2:
+        res = 42
+    os.rmtree(\"target/mayon_phase1_jit_dir\")
+    return res
+";
+        assert_eq!(run_src(src), 42);
+    }
+
+    #[test]
+    fn test_jit_stdlib_os_time_tempfile() {
+        let src = "\
+import os
+import time
+import tempfile
+
+def main() -> int:
+    let t0 = time.perf_counter()
+    let iso = time.utc_iso()
+    let ep = time.format_utc(0, \"%Y-%m-%d\")
+    let tf = tempfile.write_temp(\"mayon_jit_p2_\", \".txt\", \"hello\")
+    let mut ok = 0
+    if os.argc() >= 1 and os.path_is_abs(tf) and iso.len() == 20 and ep == \"1970-01-01\":
+        ok = 1
+    tempfile.cleanup(tf)
+    let t1 = time.perf_counter()
+    if ok == 1 and t1 >= t0:
+        return 77
+    return -1
+";
+        assert_eq!(run_src(src), 77);
+    }
+
+    #[test]
+    fn test_jit_stdlib_net_udp_and_dns() {
+        let src = "\
+import net
+
+def main() -> int:
+    let ip = net.dns_lookup(\"localhost\")
+    let sock = net.udp_bind(\"127.0.0.1:0\")
+    let port = net.udp_local_port(sock)
+    net.udp_close(sock)
+    if ip.len() > 0 and port > 0:
+        return 88
+    return -1
+";
+        assert_eq!(run_src(src), 88);
+    }
+
+    #[test]
+    fn test_jit_debugger_breakpoints_locals_and_backtrace() {
+        let src = "\
+def helper(x: int) -> int:
+    let total = x * 3
+    return total + 1
+
+def main() -> int:
+    let a = 14
+    return helper(a)
+";
+        let tokens = tokenize(src).unwrap();
+        let ast = parse(&tokens).unwrap();
+        let hir = lower(&ast);
+        let typed = check(&hir).unwrap();
+
+        mayon_rt::dbg_set_script(vec![
+            "b 3".to_string(),
+            "c".to_string(),
+            "p total".to_string(),
+            "bt".to_string(),
+            "c".to_string(),
+        ]);
+        let ret = jit_run_debug(&typed, "test_dbg.myn", src).unwrap();
+        assert_eq!(ret, 43);
+        let out = mayon_rt::dbg_take_output();
+        assert!(out.iter().any(|l| l.contains("Breakpoint set at line 3")));
+        assert!(out.iter().any(|l| l.contains("total = 42")));
+        assert!(out.iter().any(|l| l.contains("helper at line 3")));
+        assert!(out.iter().any(|l| l.contains("main at line 7")));
     }
 }

@@ -1,0 +1,87 @@
+# Project 1: Mini ATM System (All-in-One Mayon Showcase)
+# Combines struct + impl, own/ref/mut ref, requires/ensures, List[int], Dict[str, int], and OS builtins.
+
+struct Account:
+    owner: str
+    pin: int
+    balance: int
+    locked: bool
+
+impl Account:
+    def verify_pin(self: ref Account, entered: int) -> bool:
+        if self.locked:
+            return false
+        return self.pin == entered
+
+    def deposit(self: mut ref Account, amount: int):
+        requires amount > 0
+        self.balance += amount
+
+    def withdraw(self: mut ref Account, amount: int) -> bool:
+        requires amount > 0
+        if self.locked:
+            return false
+        if self.balance >= amount:
+            self.balance -= amount
+            return true
+        return false
+
+    def balance_cents(self: ref Account) -> int:
+        ensures result >= 0
+        return self.balance
+
+def sum_transactions(txns: ref List[int]) -> int:
+    let mut total = 0
+    for i in 0..txns.len():
+        total += txns[i]
+    return total
+
+def record_daily_total(ledger: mut ref Dict[str, int], user: str, amount: int):
+    requires amount >= 0
+    if ledger.has(user):
+        let prev = ledger.get(user)
+        ledger.set(user, prev + amount)
+    else:
+        ledger.set(user, amount)
+
+def archive_receipt(label: own str) -> int:
+    print_str(label)
+    return 1
+
+def main() -> int:
+    let mut acct = Account("Bala", 4321, 50000, false)
+    let txns: List[int] = []
+    let daily_withdrawn: Dict[str, int] = dict_new()
+
+    if acct.verify_pin(4321):
+        acct.deposit(15000)
+        txns.push(15000)
+
+        if acct.withdraw(20000):
+            txns.push(20000)
+            record_daily_total(daily_withdrawn, acct.owner, 20000)
+
+        if acct.withdraw(5000):
+            txns.push(5000)
+            record_daily_total(daily_withdrawn, acct.owner, 5000)
+
+    let volume = sum_transactions(txns)
+    let today_out = daily_withdrawn.get("Bala")
+    let remaining = acct.balance_cents()
+
+    # Ownership transfer (`own str`)
+    let archived = archive_receipt("ATM Session Closed")
+
+    # OS-level audit receipt
+    let receipt_path = "target/atm_receipt.txt"
+    if fs_write(receipt_path, "atm_status=ok"):
+        if fs_exists(receipt_path):
+            print_str(fs_read(receipt_path))
+            fs_remove(receipt_path)
+
+    print_int(volume)
+    print_int(today_out)
+    print_int(remaining)
+    print_int(archived)
+    print_int(time_now_ms())
+    return 0

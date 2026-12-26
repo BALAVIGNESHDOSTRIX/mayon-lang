@@ -1,0 +1,25 @@
+def count_primes_chunk(chunk_id: int) -> int:
+    let chunk = 50000
+    let start = chunk_id * chunk + 2
+    let end = start + chunk
+    let mut count = 0
+    for n in start..end:
+        let mut is_prime = true
+        let mut d = 2
+        while d * d <= n:
+            if n % d == 0:
+                is_prime = false
+                break
+            d += 1
+        if is_prime:
+            count += 1
+    return count
+
+def main() -> int:
+    let t0 = thread_spawn(count_primes_chunk, 0)
+    let t1 = thread_spawn(count_primes_chunk, 1)
+    let t2 = thread_spawn(count_primes_chunk, 2)
+    let t3 = thread_spawn(count_primes_chunk, 3)
+    let total = thread_join(t0) + thread_join(t1) + thread_join(t2) + thread_join(t3)
+    print_int(total)
+    return 0

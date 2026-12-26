@@ -1,0 +1,37 @@
+# Dense Matrix Multiplication (160x160 = 4,096,000 FMA ops)
+
+def matmul_checksum(n: int) -> float:
+    let a: List[float] = []
+    let b: List[float] = []
+    let c: List[float] = []
+
+    for i in 0..(n * n):
+        let va: float = 0.25
+        let vb: float = 0.5
+        if i % 3 == 0:
+            a.push(va + 1.0)
+        else:
+            a.push(va)
+        if i % 5 == 0:
+            b.push(vb + 0.5)
+        else:
+            b.push(vb)
+        c.push(0.0)
+
+    for i in 0..n:
+        let row_offset = i * n
+        for k in 0..n:
+            let aik = a[row_offset + k]
+            let b_offset = k * n
+            for j in 0..n:
+                c[row_offset + j] = c[row_offset + j] + aik * b[b_offset + j]
+
+    let mut total = 0.0
+    for idx in 0..(n * n):
+        total = total + c[idx]
+    return total + 0.25
+
+def main() -> int:
+    let res = matmul_checksum(160)
+    print_float(res)
+    return 0

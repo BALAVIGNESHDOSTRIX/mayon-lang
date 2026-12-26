@@ -1,0 +1,13 @@
+import pricing
+
+
+export def dispatch_fleet_batch(seed: int, depth: int) -> int:
+    if depth <= 0:
+        let zone = 1 + (seed % 3)
+        let km = 2 + (seed % 18)
+        let demand = 1 + (seed % 3)
+        let tip = (seed % 4) * 50
+        return calculate_trip_fare(zone, km, demand, tip)
+    let left = dispatch_fleet_batch(seed * 2, depth - 1)
+    let right = dispatch_fleet_batch(seed * 2 + 1, depth - 1)
+    return left + right

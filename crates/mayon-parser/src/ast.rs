@@ -10,8 +10,10 @@ pub struct Program {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
     Import { module: String, span: Span },
+    Const(ConstDef),
     Function(FnDef),
     Struct(StructDef),
+    Enum(EnumDef),
     Impl {
         target: String,
         methods: Vec<FnDef>,
@@ -23,6 +25,29 @@ pub enum Item {
         ret_type: Option<TypeExpr>,
         span: Span,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConstDef {
+    pub exported: bool,
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumVariantDef {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumDef {
+    pub name: String,
+    pub variants: Vec<EnumVariantDef>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +106,27 @@ pub enum AssignOp {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum Pattern {
+    Wildcard(Span),
+    Int(i64, Span),
+    Bool(bool, Span),
+    Str(String, Span),
+    Variant {
+        enum_name: Option<String>,
+        variant: String,
+        bindings: Vec<String>,
+        span: Span,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Let {
         name: String,
@@ -134,6 +180,11 @@ pub enum Stmt {
         body: Vec<Stmt>,
         span: Span,
     },
+    Match {
+        scrutinee: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     ExprStmt {
         expr: Expr,
         span: Span,
@@ -170,6 +221,7 @@ pub enum Expr {
     Float(f64, Span),
     Bool(bool, Span),
     Str(String, Span),
+    NoneLit(Span),
     Var(String, Span),
     ListLit(Vec<Expr>, Span),
     Index {
@@ -204,6 +256,10 @@ pub enum Expr {
         args: Vec<Expr>,
         span: Span,
     },
+    Try {
+        expr: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -213,6 +269,7 @@ impl Expr {
             | Expr::Float(_, s)
             | Expr::Bool(_, s)
             | Expr::Str(_, s)
+            | Expr::NoneLit(s)
             | Expr::Var(_, s)
             | Expr::ListLit(_, s) => *s,
             Expr::Index { span, .. }
@@ -220,7 +277,8 @@ impl Expr {
             | Expr::FieldAccess { span, .. }
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
-            | Expr::Call { span, .. } => *span,
+            | Expr::Call { span, .. }
+            | Expr::Try { span, .. } => *span,
         }
     }
 }

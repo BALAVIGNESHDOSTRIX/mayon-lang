@@ -66,6 +66,19 @@ fn hash_ty<H: Hasher>(ty: &Ty, h: &mut H) {
             6u8.hash(h);
             id.hash(h);
         }
+        Ty::Enum(id) => {
+            8u8.hash(h);
+            id.hash(h);
+        }
+        Ty::Option(inner) => {
+            9u8.hash(h);
+            hash_ty(inner, h);
+        }
+        Ty::Result(ok, err) => {
+            10u8.hash(h);
+            hash_ty(ok, h);
+            hash_ty(err, h);
+        }
         Ty::Void => 7u8.hash(h),
     }
 }
@@ -143,6 +156,18 @@ fn hash_expr<H: Hasher>(expr: &TypedExpr, h: &mut H) {
                 hash_expr(a, h);
             }
         }
+        TypedExprKind::EnumInit { tag, args } => {
+            14u8.hash(h);
+            tag.hash(h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
+        }
+        TypedExprKind::Try { expr } => {
+            15u8.hash(h);
+            hash_expr(expr, h);
+        }
         TypedExprKind::FieldAccess {
             target,
             struct_id,
@@ -171,6 +196,10 @@ fn hash_expr<H: Hasher>(expr: &TypedExpr, h: &mut H) {
             for a in args {
                 hash_expr(a, h);
             }
+        }
+        TypedExprKind::FuncAddr(name) => {
+            13u8.hash(h);
+            name.hash(h);
         }
     }
 }
@@ -252,6 +281,19 @@ fn hash_stmt<H: Hasher>(stmt: &TypedStmt, h: &mut H) {
         }
         TypedStmt::Break(_) => 8u8.hash(h),
         TypedStmt::Continue(_) => 9u8.hash(h),
+        TypedStmt::Match {
+            scrutinee, arms, ..
+        } => {
+            10u8.hash(h);
+            hash_expr(scrutinee, h);
+            arms.len().hash(h);
+            for arm in arms {
+                arm.body.len().hash(h);
+                for s in &arm.body {
+                    hash_stmt(s, h);
+                }
+            }
+        }
     }
 }
 
@@ -414,6 +456,14 @@ fn stmt_safe_for_bounds(stmt: &TypedStmt, idx_var: &str, list_var: &str) -> bool
                 && expr_safe_for_bounds(index, list_var)
                 && expr_safe_for_bounds(value, list_var)
         }
+        TypedStmt::Match {
+            scrutinee, arms, ..
+        } => {
+            expr_safe_for_bounds(scrutinee, list_var)
+                && arms
+                    .iter()
+                    .all(|a| is_safe_bounded_loop(&a.body, idx_var, list_var))
+        }
         TypedStmt::Break(_) | TypedStmt::Continue(_) => true,
     }
 }
@@ -437,9 +487,10 @@ fn expr_safe_for_bounds(expr: &TypedExpr, list_var: &str) -> bool {
             expr_safe_for_bounds(target, list_var)
                 && args.iter().all(|a| expr_safe_for_bounds(a, list_var))
         }
-        TypedExprKind::StructInit { args, .. } => {
+        TypedExprKind::StructInit { args, .. } | TypedExprKind::EnumInit { args, .. } => {
             args.iter().all(|a| expr_safe_for_bounds(a, list_var))
         }
+        TypedExprKind::Try { expr: inner } => expr_safe_for_bounds(inner, list_var),
         TypedExprKind::FieldAccess { target, .. } => expr_safe_for_bounds(target, list_var),
         TypedExprKind::Unary { expr: inner, .. } => expr_safe_for_bounds(inner, list_var),
         TypedExprKind::Binary { lhs, rhs, .. } => {
@@ -599,6 +650,22 @@ fn verify_stmts(
                 verify_expr(index, fns, bounded_loop, report)?;
                 verify_expr(value, fns, bounded_loop, report)?;
             }
+            TypedStmt::Match {
+                scrutinee, arms, ..
+            } => {
+                verify_expr(scrutinee, fns, bounded_loop, report)?;
+                for arm in arms {
+                    verify_stmts(
+                        fn_name,
+                        fn_contracts_self,
+                        &mut arm.body,
+                        fns,
+                        non_neg_vars,
+                        bounded_loop,
+                        report,
+                    )?;
+                }
+            }
             TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
         }
     }
@@ -676,12 +743,13 @@ fn verify_expr(
             }
             Ok(())
         }
-        TypedExprKind::StructInit { args, .. } => {
+        TypedExprKind::StructInit { args, .. } | TypedExprKind::EnumInit { args, .. } => {
             for a in args {
                 verify_expr(a, fns, bounded_loop, report)?;
             }
             Ok(())
         }
+        TypedExprKind::Try { expr: inner } => verify_expr(inner, fns, bounded_loop, report),
         TypedExprKind::FieldAccess { target, .. } => {
             verify_expr(target, fns, bounded_loop, report)
         }
@@ -731,16 +799,16 @@ fn eval_const_int(e: &TypedExpr) -> Option<i64> {
         TypedExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => eval_const_int(expr).map(|v| -v),
+        } => eval_const_int(expr).and_then(|v| v.checked_neg()),
         TypedExprKind::Binary { op, lhs, rhs } => {
             let l = eval_const_int(lhs)?;
             let r = eval_const_int(rhs)?;
             match op {
-                BinOp::Add => Some(l + r),
-                BinOp::Sub => Some(l - r),
-                BinOp::Mul => Some(l * r),
-                BinOp::Div if r != 0 => Some(l / r),
-                BinOp::Mod if r != 0 => Some(l % r),
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
+                BinOp::Div if r != 0 => l.checked_div(r),
+                BinOp::Mod if r != 0 => l.checked_rem(r),
                 _ => None,
             }
         }
@@ -784,14 +852,14 @@ fn eval_int_with_env(e: &TypedExpr, env: &HashMap<String, i64>) -> Option<i64> {
         TypedExprKind::Unary {
             op: UnaryOp::Neg,
             expr,
-        } => eval_int_with_env(expr, env).map(|v| -v),
+        } => eval_int_with_env(expr, env).and_then(|v| v.checked_neg()),
         TypedExprKind::Binary { op, lhs, rhs } => {
             let l = eval_int_with_env(lhs, env)?;
             let r = eval_int_with_env(rhs, env)?;
             match op {
-                BinOp::Add => Some(l + r),
-                BinOp::Sub => Some(l - r),
-                BinOp::Mul => Some(l * r),
+                BinOp::Add => l.checked_add(r),
+                BinOp::Sub => l.checked_sub(r),
+                BinOp::Mul => l.checked_mul(r),
                 _ => None,
             }
         }

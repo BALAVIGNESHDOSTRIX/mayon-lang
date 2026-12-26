@@ -1,0 +1,9 @@
+import pricing
+import dispatch
+
+
+def main() -> int:
+    # Dispatches 2^16 = 65,536 trips
+    let total_revenue = dispatch_fleet_batch(1, 16)
+    print_int(total_revenue)
+    return 0

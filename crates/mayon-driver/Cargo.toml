@@ -2,6 +2,7 @@
 name = "mayon-driver"
 version.workspace = true
 edition.workspace = true
+authors.workspace = true
 
 [[bin]]
 name = "mayon"

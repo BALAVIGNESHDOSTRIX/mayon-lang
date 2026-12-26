@@ -5,9 +5,39 @@
 
 use mayon_lexer::Span;
 use mayon_parser::{
-    AssignOp, BinOp, Contract, Expr, FnDef, Item, Ownership, Program, Stmt, StructDef, TypeExpr,
-    UnaryOp,
+    AssignOp, BinOp, ConstDef, Contract, EnumDef, Expr, FnDef, Item, Ownership, Pattern, Program,
+    Stmt, StructDef, TypeExpr, UnaryOp,
 };
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirConst {
+    pub exported: bool,
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub value: HirExpr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirEnumVariant {
+    pub name: String,
+    pub fields: Vec<TypeExpr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirEnum {
+    pub name: String,
+    pub variants: Vec<HirEnumVariant>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HirMatchArm {
+    pub pattern: Pattern,
+    pub body: Vec<HirStmt>,
+    pub span: Span,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirStruct {
@@ -27,7 +57,9 @@ pub struct HirExternFn {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirProgram {
     pub imports: Vec<String>,
+    pub consts: Vec<HirConst>,
     pub structs: Vec<HirStruct>,
+    pub enums: Vec<HirEnum>,
     pub extern_fns: Vec<HirExternFn>,
     pub functions: Vec<HirFn>,
 }
@@ -93,6 +125,11 @@ pub enum HirStmt {
         body: Vec<HirStmt>,
         span: Span,
     },
+    Match {
+        scrutinee: HirExpr,
+        arms: Vec<HirMatchArm>,
+        span: Span,
+    },
     ExprStmt {
         expr: HirExpr,
         span: Span,
@@ -105,6 +142,7 @@ pub enum HirExpr {
     Float(f64, Span),
     Bool(bool, Span),
     Str(String, Span),
+    NoneLit(Span),
     Var(String, Span),
     ListLit(Vec<HirExpr>, Span),
     Index {
@@ -139,18 +177,26 @@ pub enum HirExpr {
         args: Vec<HirExpr>,
         span: Span,
     },
+    Try {
+        expr: Box<HirExpr>,
+        span: Span,
+    },
 }
 
 /// Lowers an AST [`Program`] into a desugared [`HirProgram`].
 pub fn lower(program: &Program) -> HirProgram {
     let mut imports = Vec::new();
+    let mut consts = Vec::new();
     let mut structs = Vec::new();
+    let mut enums = Vec::new();
     let mut extern_fns = Vec::new();
     let mut functions = Vec::new();
     for item in &program.items {
         match item {
             Item::Import { module, .. } => imports.push(module.clone()),
+            Item::Const(c) => consts.push(lower_const(c)),
             Item::Struct(s) => structs.push(lower_struct(s)),
+            Item::Enum(e) => enums.push(lower_enum(e)),
             Item::Function(f) => functions.push(lower_fn(f)),
             Item::ExternFn {
                 name,
@@ -181,9 +227,37 @@ pub fn lower(program: &Program) -> HirProgram {
     }
     HirProgram {
         imports,
+        consts,
         structs,
+        enums,
         extern_fns,
         functions,
+    }
+}
+
+fn lower_const(c: &ConstDef) -> HirConst {
+    HirConst {
+        exported: c.exported,
+        name: c.name.clone(),
+        ty: c.ty.clone(),
+        value: lower_expr(&c.value),
+        span: c.span,
+    }
+}
+
+fn lower_enum(e: &EnumDef) -> HirEnum {
+    HirEnum {
+        name: e.name.clone(),
+        variants: e
+            .variants
+            .iter()
+            .map(|v| HirEnumVariant {
+                name: v.name.clone(),
+                fields: v.fields.clone(),
+                span: v.span,
+            })
+            .collect(),
+        span: e.span,
     }
 }
 
@@ -427,6 +501,24 @@ fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
                 span: *span,
             });
         }
+        Stmt::Match {
+            scrutinee,
+            arms,
+            span,
+        } => {
+            out.push(HirStmt::Match {
+                scrutinee: lower_expr(scrutinee),
+                arms: arms
+                    .iter()
+                    .map(|a| HirMatchArm {
+                        pattern: a.pattern.clone(),
+                        body: lower_block(&a.body),
+                        span: a.span,
+                    })
+                    .collect(),
+                span: *span,
+            });
+        }
         Stmt::ExprStmt { expr, span } => {
             out.push(HirStmt::ExprStmt {
                 expr: lower_expr(expr),
@@ -442,6 +534,7 @@ fn lower_expr(expr: &Expr) -> HirExpr {
         Expr::Float(v, s) => HirExpr::Float(*v, *s),
         Expr::Bool(v, s) => HirExpr::Bool(*v, *s),
         Expr::Str(v, s) => HirExpr::Str(v.clone(), *s),
+        Expr::NoneLit(s) => HirExpr::NoneLit(*s),
         Expr::Var(v, s) => HirExpr::Var(v.clone(), *s),
         Expr::ListLit(elems, s) => HirExpr::ListLit(elems.iter().map(lower_expr).collect(), *s),
         Expr::Index {
@@ -489,6 +582,10 @@ fn lower_expr(expr: &Expr) -> HirExpr {
             args: args.iter().map(lower_expr).collect(),
             span: *span,
         },
+        Expr::Try { expr, span } => HirExpr::Try {
+            expr: Box::new(lower_expr(expr)),
+            span: *span,
+        },
     }
 }
 
@@ -517,6 +614,12 @@ fn replace_for_continue(stmts: &mut Vec<HirStmt>, var: &str, span: Span) {
             } => {
                 replace_for_continue(then_body, var, span);
                 replace_for_continue(else_body, var, span);
+                i += 1;
+            }
+            HirStmt::Match { arms, .. } => {
+                for arm in arms {
+                    replace_for_continue(&mut arm.body, var, span);
+                }
                 i += 1;
             }
             HirStmt::While { .. } => {

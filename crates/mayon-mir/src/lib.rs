@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use mayon_lexer::Span;
 use mayon_parser::{BinOp, Ownership};
-use mayon_typeck::{Ty, TypedExpr, TypedExprKind, TypedFn, TypedProgram, TypedStmt};
+use mayon_typeck::{
+    Ty, TypedExpr, TypedExprKind, TypedFn, TypedPattern, TypedProgram, TypedStmt,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LocalId(pub usize);
@@ -126,7 +128,10 @@ fn is_copy(ty: &Ty) -> bool {
 }
 
 fn is_heap_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Dict(_, _) | Ty::Struct(_))
+    matches!(
+        ty,
+        Ty::List(_) | Ty::Dict(_, _) | Ty::Struct(_) | Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _)
+    )
 }
 
 /// Lowers a typed program into a CFG-based [`MirProgram`] with explicit `Drop`s.
@@ -250,7 +255,8 @@ impl<'a> MirBuilder<'a> {
             TypedExprKind::Int(_)
             | TypedExprKind::Float(_)
             | TypedExprKind::Bool(_)
-            | TypedExprKind::Str(_) => MirRvalue::Use(MirOperand::Const),
+            | TypedExprKind::Str(_)
+            | TypedExprKind::FuncAddr(_) => MirRvalue::Use(MirOperand::Const),
             TypedExprKind::Var(_) => {
                 let op = self.lower_operand(expr, Ownership::Own);
                 MirRvalue::Use(op)
@@ -262,12 +268,16 @@ impl<'a> MirBuilder<'a> {
                     .collect();
                 MirRvalue::ListLit(ops)
             }
-            TypedExprKind::StructInit { args, .. } => {
+            TypedExprKind::StructInit { args, .. } | TypedExprKind::EnumInit { args, .. } => {
                 let ops = args
                     .iter()
                     .map(|a| self.lower_operand(a, Ownership::Own))
                     .collect();
                 MirRvalue::StructInit(ops)
+            }
+            TypedExprKind::Try { expr: inner } => {
+                let op = self.lower_operand(inner, Ownership::Ref);
+                MirRvalue::Use(op)
             }
             TypedExprKind::Index { target, index, .. } => {
                 let t = self.lower_operand(target, Ownership::Ref);
@@ -509,6 +519,47 @@ impl<'a> MirBuilder<'a> {
 
                 self.cur_bb = exit_bb;
                 false
+            }
+            TypedStmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                let s_op = self.lower_operand(scrutinee, Ownership::Ref);
+                self.emit(MirStmt::Eval(MirRvalue::Use(s_op), *span));
+                let merge_bb = self.new_block();
+                let mut all_term = true;
+                for arm in arms {
+                    let arm_bb = self.new_block();
+                    let next_bb = self.new_block();
+                    self.terminate(Terminator::Branch {
+                        cond: MirOperand::Const,
+                        then_bb: arm_bb,
+                        else_bb: next_bb,
+                    });
+                    self.cur_bb = arm_bb;
+                    self.scopes.push(Vec::new());
+                    if let TypedPattern::Variant { bindings, .. } = &arm.pattern {
+                        for (bname, bty) in bindings {
+                            if bname != "_" {
+                                let lid = self.alloc_local(bname.clone(), bty.clone(), false);
+                                self.scopes.last_mut().unwrap().push(lid);
+                            }
+                        }
+                    }
+                    let arm_term = self.lower_stmts(&arm.body);
+                    if !arm_term {
+                        all_term = false;
+                        self.pop_scope_with_drops(arm.span);
+                        self.terminate(Terminator::Goto(merge_bb));
+                    } else {
+                        self.scopes.pop();
+                    }
+                    self.cur_bb = next_bb;
+                }
+                self.terminate(Terminator::Goto(merge_bb));
+                self.cur_bb = merge_bb;
+                all_term
             }
             TypedStmt::ExprStmt { expr, span } => {
                 if let TypedExprKind::Call { callee, .. } = &expr.kind {

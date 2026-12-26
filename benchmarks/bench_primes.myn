@@ -1,0 +1,22 @@
+# Prime counter up to 100,000 in Mayon (.myn)
+
+def is_prime(n: int) -> int:
+    if n < 2:
+        return 0
+    let mut d = 2
+    while d * d <= n:
+        if n % d == 0:
+            return 0
+        d += 1
+    return 1
+
+def count_primes(limit: int) -> int:
+    let mut count = 0
+    for n in 2..limit:
+        count += is_prime(n)
+    return count
+
+def main() -> int:
+    let res = count_primes(100000)
+    print_int(res)
+    return 0

@@ -1,0 +1,30 @@
+# Mandelbrot Escape-Time Grid (400x400, max 100 iterations)
+
+def mandelbrot_checksum(size: int, max_iter: int) -> int:
+    let mut total_iters = 0
+    let d_ci = 2.4 / 400.0
+    let d_cr = 3.0 / 400.0
+    let mut ci = -1.2
+    for py in 0..size:
+        let mut cr = -2.0
+        for px in 0..size:
+            let mut zr = 0.0
+            let mut zi = 0.0
+            let mut iter = 0
+            while iter < max_iter:
+                let zr2 = zr * zr
+                let zi2 = zi * zi
+                if zr2 + zi2 > 4.0:
+                    break
+                zi = 2.0 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                iter += 1
+            total_iters += iter
+            cr = cr + d_cr
+        ci = ci + d_ci
+    return total_iters
+
+def main() -> int:
+    let res = mandelbrot_checksum(400, 100)
+    print_int(res)
+    return 0

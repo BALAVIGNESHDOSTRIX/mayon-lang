@@ -280,7 +280,7 @@ dependencies = [
 
 [[package]]
 name = "mayon-borrowck"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-hir",
  "mayon-lexer",
@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "mayon-codegen-cranelift"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "mayon-driver"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-borrowck",
  "mayon-codegen-cranelift",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "mayon-hir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-lexer",
  "mayon-parser",
@@ -331,15 +331,15 @@ dependencies = [
 
 [[package]]
 name = "mayon-lexer"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mayon-migrate"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mayon-mir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-hir",
  "mayon-lexer",
@@ -349,18 +349,18 @@ dependencies = [
 
 [[package]]
 name = "mayon-parser"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-lexer",
 ]
 
 [[package]]
 name = "mayon-rt"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "mayon-typeck"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-hir",
  "mayon-lexer",
@@ -369,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "mayon-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mayon-hir",
  "mayon-lexer",

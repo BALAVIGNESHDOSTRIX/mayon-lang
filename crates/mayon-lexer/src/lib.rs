@@ -340,6 +340,7 @@ impl<'a> Lexer<'a> {
         let kind = match text {
             "def" => TokenKind::Def,
             "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
             "interface" => TokenKind::Interface,
             "impl" => TokenKind::Impl,
             "export" => TokenKind::Export,
@@ -371,7 +372,7 @@ impl<'a> Lexer<'a> {
             "unsafe" => TokenKind::Unsafe,
             "true" => TokenKind::True,
             "false" => TokenKind::False,
-            "none" => TokenKind::None,
+            "none" | "None" => TokenKind::None,
             "and" => TokenKind::And,
             "or" => TokenKind::Or,
             "not" => TokenKind::Not,

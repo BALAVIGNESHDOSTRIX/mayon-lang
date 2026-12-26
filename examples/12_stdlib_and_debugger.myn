@@ -1,0 +1,58 @@
+import io
+import os
+import time
+import tempfile
+import json
+import net
+
+const APP_NAME = "mayon-prod-demo"
+
+enum Mode:
+    Fast
+    Verbose
+
+def build_report(m: Mode, workers: int) -> Result[str, str]:
+    if workers <= 0:
+        return Err("workers must be positive")
+    let obj = json.obj_new()
+    json.obj_set_str(obj, "app", APP_NAME)
+    json.obj_set_int(obj, "workers", workers)
+    json.obj_set_str(obj, "utc", time.utc_iso())
+    match m:
+        case Mode.Fast:
+            json.obj_set_bool(obj, "verbose", false)
+        case Mode.Verbose:
+            json.obj_set_bool(obj, "verbose", true)
+    let out = json.dumps(obj)
+    json.free(obj)
+    return Ok(out)
+
+def run_pipeline() -> Result[int, str]:
+    let t0 = time.perf_counter()
+    let report = build_report(Mode.Fast, 4)?
+    let tmp = tempfile.write_temp("mayon_demo_", ".json", report)
+    let f = io.open(tmp, "r")
+    let line = io.readline(f)
+    io.close(f)
+
+    let parsed = json.loads(line)
+    let w = json.get_int(parsed, "workers")
+    json.free(parsed)
+    tempfile.cleanup(tmp)
+
+    let ip = net.dns_lookup("localhost")
+    let elapsed = time.perf_counter() - t0
+    print_str(APP_NAME)
+    print_str(ip)
+    print_int(w)
+    print_float(elapsed)
+    return Ok(0)
+
+def main() -> int:
+    let res = run_pipeline()
+    match res:
+        case Ok(code):
+            return code
+        case Err(msg):
+            print_str(msg)
+            return 1

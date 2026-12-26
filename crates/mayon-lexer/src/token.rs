@@ -48,6 +48,7 @@ pub enum TokenKind {
     // Keywords
     Def,
     Struct,
+    Enum,
     Interface,
     Impl,
     Export,

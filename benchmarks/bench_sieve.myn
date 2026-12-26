@@ -1,0 +1,27 @@
+# Sieve of Eratosthenes up to 1,000,000
+
+def sieve_count(limit: int) -> int:
+    let is_prime: List[int] = []
+    for i in 0..limit:
+        is_prime.push(1)
+    is_prime[0] = 0
+    is_prime[1] = 0
+
+    let mut p = 2
+    while p * p < limit:
+        if is_prime[p] == 1:
+            let mut multiple = p * p
+            while multiple < limit:
+                is_prime[multiple] = 0
+                multiple += p
+        p += 1
+
+    let mut count = 0
+    for i in 2..limit:
+        count += is_prime[i]
+    return count
+
+def main() -> int:
+    let res = sieve_count(1000000)
+    print_int(res)
+    return 0

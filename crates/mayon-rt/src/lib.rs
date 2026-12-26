@@ -1,15 +1,71 @@
 //! Native C-ABI runtime library for Mayon (`List`, `Dict`, `Struct`, I/O, and traps).
 
 use std::cell::{RefCell, UnsafeCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, CStr, CString};
-use std::sync::atomic::{fence, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::process::Child;
+use std::sync::atomic::{fence, AtomicBool, AtomicI64, AtomicPtr, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
+use std::thread::JoinHandle;
 
+/// Flips permanently to `true` before the first OS thread is spawned via `thread_spawn`.
+/// While `false`, only the main thread exists so container accesses avoid lock overhead.
+/// Once `true`, all container reads/writes synchronize through per-object `RwLock`s.
+static MULTITHREADED: AtomicBool = AtomicBool::new(false);
+static NEXT_THREAD_ID: AtomicI64 = AtomicI64::new(1);
+
+thread_local! {
+    static CUR_THREAD_ID: i64 = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+}
+
+struct SyncCell<T> {
+    lock: RwLock<()>,
+    inner: UnsafeCell<T>,
+}
+
+unsafe impl<T: Send> Sync for SyncCell<T> {}
+unsafe impl<T: Send> Send for SyncCell<T> {}
+
+impl<T> SyncCell<T> {
+    fn new(val: T) -> Self {
+        Self {
+            lock: RwLock::new(()),
+            inner: UnsafeCell::new(val),
+        }
+    }
+
+    #[inline(always)]
+    fn with_read<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        if MULTITHREADED.load(Ordering::Relaxed) {
+            let _g = self.lock.read().unwrap_or_else(|e| e.into_inner());
+            f(unsafe { &*self.inner.get() })
+        } else {
+            f(unsafe { &*self.inner.get() })
+        }
+    }
+
+    #[inline(always)]
+    fn with_write<R>(&self, f: impl FnOnce(&mut T) -> R) -> R {
+        if MULTITHREADED.load(Ordering::Relaxed) {
+            let _g = self.lock.write().unwrap_or_else(|e| e.into_inner());
+            f(unsafe { &mut *self.inner.get() })
+        } else {
+            f(unsafe { &mut *self.inner.get() })
+        }
+    }
+
+    fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
+}
+
+#[repr(C)]
 struct ListObj {
-    refcount: AtomicUsize,
-    data: UnsafeCell<Vec<i64>>,
-    elem_drop: UnsafeCell<Option<extern "C" fn(i64)>>,
+    data_ptr: AtomicPtr<i64>, // offset 0: cached Vec::as_mut_ptr()
+    len: AtomicUsize,         // offset 8: cached Vec::len()
+    refcount: AtomicUsize,    // offset 16
+    data: SyncCell<Vec<i64>>,
+    elem_drop: SyncCell<Option<extern "C" fn(i64)>>,
 }
 
 impl Drop for ListObj {
@@ -26,8 +82,8 @@ impl Drop for ListObj {
 
 struct StructObj {
     refcount: AtomicUsize,
-    data: UnsafeCell<Box<[i64]>>,
-    field_drops: UnsafeCell<Box<[Option<extern "C" fn(i64)>]>>,
+    data: SyncCell<Box<[i64]>>,
+    field_drops: SyncCell<Box<[Option<extern "C" fn(i64)>]>>,
 }
 
 impl Drop for StructObj {
@@ -46,8 +102,8 @@ impl Drop for StructObj {
 
 struct DictObj {
     refcount: AtomicUsize,
-    data: UnsafeCell<HashMap<String, i64>>,
-    val_drop: UnsafeCell<Option<extern "C" fn(i64)>>,
+    data: SyncCell<HashMap<String, i64>>,
+    val_drop: SyncCell<Option<extern "C" fn(i64)>>,
 }
 
 impl Drop for DictObj {
@@ -60,6 +116,25 @@ impl Drop for DictObj {
             }
         }
     }
+}
+
+struct MayonMutex {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+struct MayonChannel {
+    state: Mutex<(VecDeque<i64>, bool)>, // (queue, closed)
+    cvar: Condvar,
+}
+
+struct MayonThread {
+    handle: Mutex<Option<JoinHandle<i64>>>,
+}
+
+struct MayonChild {
+    child: Mutex<Child>,
+    pid: u32,
 }
 
 thread_local! {
@@ -87,15 +162,15 @@ fn decode_drop_fn(drop_fn: i64) -> Option<extern "C" fn(i64)> {
     }
 }
 
-fn tracked_strings() -> &'static Mutex<HashSet<usize>> {
-    static STRINGS: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
-    STRINGS.get_or_init(|| Mutex::new(HashSet::new()))
+fn tracked_strings() -> &'static Mutex<HashMap<usize, usize>> {
+    static STRINGS: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    STRINGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn alloc_tracked_cstring(s: CString) -> i64 {
     let ptr = s.into_raw();
-    if let Ok(mut set) = tracked_strings().lock() {
-        set.insert(ptr as usize);
+    if let Ok(mut map) = tracked_strings().lock() {
+        map.insert(ptr as usize, 1);
     }
     ptr as i64
 }
@@ -130,10 +205,15 @@ pub extern "C" fn print_str(handle: i64) {
 
 #[no_mangle]
 pub extern "C" fn __mayon_list_new() -> i64 {
+    let mut v = Vec::new();
+    let ptr = v.as_mut_ptr();
+    let len = v.len();
     let obj = Box::new(ListObj {
+        data_ptr: AtomicPtr::new(ptr),
+        len: AtomicUsize::new(len),
         refcount: AtomicUsize::new(1),
-        data: UnsafeCell::new(Vec::new()),
-        elem_drop: UnsafeCell::new(None),
+        data: SyncCell::new(v),
+        elem_drop: SyncCell::new(None),
     });
     Box::into_raw(obj) as i64
 }
@@ -144,9 +224,7 @@ pub extern "C" fn __mayon_list_set_elem_drop(handle: i64, drop_fn: i64) {
         return;
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    unsafe {
-        *obj.elem_drop.get() = decode_drop_fn(drop_fn);
-    }
+    obj.elem_drop.with_write(|slot| *slot = decode_drop_fn(drop_fn));
 }
 
 #[no_mangle]
@@ -155,8 +233,12 @@ pub extern "C" fn __mayon_list_push(handle: i64, val: i64) {
         null_handle_trap("list", "__mayon_list_push");
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    let v = unsafe { &mut *obj.data.get() };
-    v.push(val);
+    let (ptr, len) = obj.data.with_write(|v| {
+        v.push(val);
+        (v.as_mut_ptr(), v.len())
+    });
+    obj.data_ptr.store(ptr, Ordering::Relaxed);
+    obj.len.store(len, Ordering::Relaxed);
 }
 
 #[no_mangle]
@@ -165,8 +247,7 @@ pub extern "C" fn __mayon_list_len(handle: i64) -> i64 {
         return 0;
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    let v = unsafe { &*obj.data.get() };
-    v.len() as i64
+    obj.data.with_read(|v| v.len() as i64)
 }
 
 #[no_mangle]
@@ -175,16 +256,17 @@ pub extern "C" fn __mayon_list_get(handle: i64, idx: i64) -> i64 {
         null_handle_trap("list", "__mayon_list_get");
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    let v = unsafe { &*obj.data.get() };
-    if idx < 0 || (idx as usize) >= v.len() {
-        eprintln!(
-            "runtime error: list index out of bounds: {} (len {})",
-            idx,
-            v.len()
-        );
-        std::process::exit(103);
-    }
-    v[idx as usize]
+    obj.data.with_read(|v| {
+        if idx < 0 || (idx as usize) >= v.len() {
+            eprintln!(
+                "runtime error: list index out of bounds: {} (len {})",
+                idx,
+                v.len()
+            );
+            std::process::exit(103);
+        }
+        v[idx as usize]
+    })
 }
 
 #[no_mangle]
@@ -193,8 +275,7 @@ pub extern "C" fn __mayon_list_get_unchecked(handle: i64, idx: i64) -> i64 {
         null_handle_trap("list", "__mayon_list_get_unchecked");
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    let v = unsafe { &*obj.data.get() };
-    unsafe { *v.get_unchecked(idx as usize) }
+    obj.data.with_read(|v| unsafe { *v.get_unchecked(idx as usize) })
 }
 
 #[no_mangle]
@@ -203,16 +284,25 @@ pub extern "C" fn __mayon_list_set(handle: i64, idx: i64, val: i64) {
         null_handle_trap("list", "__mayon_list_set");
     }
     let obj = unsafe { &*(handle as *const ListObj) };
-    let v = unsafe { &mut *obj.data.get() };
-    if idx < 0 || (idx as usize) >= v.len() {
-        eprintln!(
-            "runtime error: list index out of bounds: {} (len {})",
-            idx,
-            v.len()
-        );
-        std::process::exit(103);
+    let old = obj.data.with_write(|v| {
+        if idx < 0 || (idx as usize) >= v.len() {
+            eprintln!(
+                "runtime error: list index out of bounds: {} (len {})",
+                idx,
+                v.len()
+            );
+            std::process::exit(103);
+        }
+        let prev = v[idx as usize];
+        v[idx as usize] = val;
+        prev
+    });
+    if old != 0 && old != val {
+        let drop_fn = obj.elem_drop.with_read(|d| *d);
+        if let Some(f) = drop_fn {
+            f(old);
+        }
     }
-    v[idx as usize] = val;
 }
 
 #[no_mangle]
@@ -246,8 +336,8 @@ pub extern "C" fn __mayon_struct_new(num_fields: i64) -> i64 {
     };
     let obj = Box::new(StructObj {
         refcount: AtomicUsize::new(1),
-        data: UnsafeCell::new(vec![0i64; count].into_boxed_slice()),
-        field_drops: UnsafeCell::new(vec![None; count].into_boxed_slice()),
+        data: SyncCell::new(vec![0i64; count].into_boxed_slice()),
+        field_drops: SyncCell::new(vec![None; count].into_boxed_slice()),
     });
     Box::into_raw(obj) as i64
 }
@@ -258,10 +348,11 @@ pub extern "C" fn __mayon_struct_set_field_drop(handle: i64, idx: i64, drop_fn: 
         return;
     }
     let obj = unsafe { &*(handle as *const StructObj) };
-    let drops = unsafe { &mut *obj.field_drops.get() };
-    if idx >= 0 && (idx as usize) < drops.len() {
-        drops[idx as usize] = decode_drop_fn(drop_fn);
-    }
+    obj.field_drops.with_write(|drops| {
+        if idx >= 0 && (idx as usize) < drops.len() {
+            drops[idx as usize] = decode_drop_fn(drop_fn);
+        }
+    });
 }
 
 #[no_mangle]
@@ -270,16 +361,27 @@ pub extern "C" fn __mayon_struct_set(handle: i64, idx: i64, val: i64) {
         null_handle_trap("struct", "__mayon_struct_set");
     }
     let obj = unsafe { &*(handle as *const StructObj) };
-    let fields = unsafe { &mut *obj.data.get() };
-    if idx < 0 || (idx as usize) >= fields.len() {
-        eprintln!(
-            "runtime error: struct field index out of bounds: {} (len {})",
-            idx,
-            fields.len()
-        );
-        std::process::exit(103);
+    let old = obj.data.with_write(|fields| {
+        if idx < 0 || (idx as usize) >= fields.len() {
+            eprintln!(
+                "runtime error: struct field index out of bounds: {} (len {})",
+                idx,
+                fields.len()
+            );
+            std::process::exit(103);
+        }
+        let prev = fields[idx as usize];
+        fields[idx as usize] = val;
+        prev
+    });
+    if old != 0 && old != val {
+        let drop_fn = obj
+            .field_drops
+            .with_read(|drops| drops.get(idx as usize).copied().flatten());
+        if let Some(f) = drop_fn {
+            f(old);
+        }
     }
-    fields[idx as usize] = val;
 }
 
 #[no_mangle]
@@ -288,16 +390,17 @@ pub extern "C" fn __mayon_struct_get(handle: i64, idx: i64) -> i64 {
         null_handle_trap("struct", "__mayon_struct_get");
     }
     let obj = unsafe { &*(handle as *const StructObj) };
-    let fields = unsafe { &*obj.data.get() };
-    if idx < 0 || (idx as usize) >= fields.len() {
-        eprintln!(
-            "runtime error: struct field index out of bounds: {} (len {})",
-            idx,
-            fields.len()
-        );
-        std::process::exit(103);
-    }
-    fields[idx as usize]
+    obj.data.with_read(|fields| {
+        if idx < 0 || (idx as usize) >= fields.len() {
+            eprintln!(
+                "runtime error: struct field index out of bounds: {} (len {})",
+                idx,
+                fields.len()
+            );
+            std::process::exit(103);
+        }
+        fields[idx as usize]
+    })
 }
 
 #[no_mangle]
@@ -326,8 +429,8 @@ pub extern "C" fn __mayon_struct_free(handle: i64) {
 pub extern "C" fn dict_new() -> i64 {
     let obj = Box::new(DictObj {
         refcount: AtomicUsize::new(1),
-        data: UnsafeCell::new(HashMap::new()),
-        val_drop: UnsafeCell::new(None),
+        data: SyncCell::new(HashMap::new()),
+        val_drop: SyncCell::new(None),
     });
     Box::into_raw(obj) as i64
 }
@@ -338,9 +441,7 @@ pub extern "C" fn __mayon_dict_set_val_drop(handle: i64, drop_fn: i64) {
         return;
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    unsafe {
-        *obj.val_drop.get() = decode_drop_fn(drop_fn);
-    }
+    obj.val_drop.with_write(|slot| *slot = decode_drop_fn(drop_fn));
 }
 
 #[no_mangle]
@@ -352,11 +453,18 @@ pub extern "C" fn __mayon_dict_set(handle: i64, key_handle: i64, val: i64) {
         null_handle_trap("dict key", "__mayon_dict_set");
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    let map = unsafe { &mut *obj.data.get() };
     let key = unsafe { CStr::from_ptr(key_handle as *const c_char) }
         .to_string_lossy()
         .into_owned();
-    map.insert(key, val);
+    let old = obj.data.with_write(|map| map.insert(key, val));
+    if let Some(old_val) = old {
+        if old_val != 0 && old_val != val {
+            let drop_fn = obj.val_drop.with_read(|d| *d);
+            if let Some(f) = drop_fn {
+                f(old_val);
+            }
+        }
+    }
 }
 
 #[no_mangle]
@@ -369,9 +477,8 @@ pub extern "C" fn __mayon_dict_get(handle: i64, key_handle: i64) -> i64 {
         return 0;
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    let map = unsafe { &*obj.data.get() };
     let key = unsafe { CStr::from_ptr(key_handle as *const c_char) }.to_string_lossy();
-    match map.get(key.as_ref()) {
+    obj.data.with_read(|map| match map.get(key.as_ref()) {
         Some(&v) => {
             clear_last_error();
             v
@@ -380,7 +487,7 @@ pub extern "C" fn __mayon_dict_get(handle: i64, key_handle: i64) -> i64 {
             set_last_error(format!("key not found: {}", key));
             0
         }
-    }
+    })
 }
 
 #[no_mangle]
@@ -389,13 +496,14 @@ pub extern "C" fn __mayon_dict_has(handle: i64, key_handle: i64) -> i8 {
         return 0;
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    let map = unsafe { &*obj.data.get() };
     let key = unsafe { CStr::from_ptr(key_handle as *const c_char) }.to_string_lossy();
-    if map.contains_key(key.as_ref()) {
-        1
-    } else {
-        0
-    }
+    obj.data.with_read(|map| {
+        if map.contains_key(key.as_ref()) {
+            1
+        } else {
+            0
+        }
+    })
 }
 
 #[no_mangle]
@@ -404,8 +512,7 @@ pub extern "C" fn __mayon_dict_len(handle: i64) -> i64 {
         return 0;
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    let map = unsafe { &*obj.data.get() };
-    map.len() as i64
+    obj.data.with_read(|map| map.len() as i64)
 }
 
 #[no_mangle]
@@ -437,11 +544,33 @@ pub extern "C" fn __mayon_panic_div_zero() -> ! {
 }
 
 #[no_mangle]
+pub extern "C" fn __mayon_panic_div_zero_at(line: i64, col: i64) -> ! {
+    eprintln!("runtime error at {}:{}: division or modulo by zero", line, col);
+    std::process::exit(101);
+}
+
+#[no_mangle]
 pub extern "C" fn __mayon_panic_contract(kind: i64) -> ! {
     if kind == 0 {
         eprintln!("runtime error: requires pre-condition violated");
     } else {
         eprintln!("runtime error: ensures post-condition violated");
+    }
+    std::process::exit(102);
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_panic_contract_at(kind: i64, line: i64, col: i64) -> ! {
+    if kind == 0 {
+        eprintln!(
+            "runtime error at {}:{}: requires pre-condition violated",
+            line, col
+        );
+    } else {
+        eprintln!(
+            "runtime error at {}:{}: ensures post-condition violated",
+            line, col
+        );
     }
     std::process::exit(102);
 }
@@ -492,17 +621,40 @@ pub extern "C" fn __mayon_str_concat(a: i64, b: i64) -> i64 {
 }
 
 #[no_mangle]
+pub extern "C" fn __mayon_str_retain(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    let addr = handle as usize;
+    if let Ok(mut map) = tracked_strings().lock() {
+        if let Some(rc) = map.get_mut(&addr) {
+            *rc += 1;
+        }
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn __mayon_str_free(handle: i64) {
     if handle == 0 {
         return;
     }
     let addr = handle as usize;
-    let was_tracked = if let Ok(mut set) = tracked_strings().lock() {
-        set.remove(&addr)
+    let should_free = if let Ok(mut map) = tracked_strings().lock() {
+        if let Some(rc) = map.get_mut(&addr) {
+            if *rc > 1 {
+                *rc -= 1;
+                false
+            } else {
+                map.remove(&addr);
+                true
+            }
+        } else {
+            false
+        }
     } else {
         false
     };
-    if was_tracked {
+    if should_free {
         unsafe {
             drop(CString::from_raw(handle as *mut c_char));
         }
@@ -510,9 +662,18 @@ pub extern "C" fn __mayon_str_free(handle: i64) {
 }
 
 #[no_mangle]
+pub extern "C" fn __mayon_rt_tracked_string_count() -> i64 {
+    if let Ok(map) = tracked_strings().lock() {
+        map.len() as i64
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn __mayon_rt_cleanup() {
-    let ptrs: Vec<usize> = if let Ok(mut set) = tracked_strings().lock() {
-        set.drain().collect()
+    let ptrs: Vec<usize> = if let Ok(mut map) = tracked_strings().lock() {
+        map.drain().map(|(addr, _)| addr).collect()
     } else {
         Vec::new()
     };
@@ -523,6 +684,11 @@ pub extern "C" fn __mayon_rt_cleanup() {
             }
         }
     }
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_print_exit(ret: i64) {
+    println!("main() returned: {}", ret);
 }
 
 #[no_mangle]
@@ -639,12 +805,2541 @@ pub extern "C" fn time_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[no_mangle]
+pub extern "C" fn time_sleep_ms(ms: i64) {
+    if ms > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_append(path: i64, content: i64) -> i8 {
+    use std::io::Write;
+    if path == 0 || content == 0 {
+        set_last_error("null path or content in fs_append");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    let c = unsafe { CStr::from_ptr(content as *const c_char) }.to_bytes();
+    match std::fs::OpenOptions::new().create(true).append(true).open(p.as_ref()) {
+        Ok(mut f) => match f.write_all(c) {
+            Ok(()) => {
+                clear_last_error();
+                1
+            }
+            Err(e) => {
+                set_last_error(e.to_string());
+                0
+            }
+        },
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_mkdir(path: i64) -> i8 {
+    if path == 0 {
+        set_last_error("null path in fs_mkdir");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::create_dir_all(p.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_rmdir(path: i64) -> i8 {
+    if path == 0 {
+        set_last_error("null path in fs_rmdir");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::remove_dir_all(p.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_is_file(path: i64) -> i8 {
+    if path == 0 {
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    if std::path::Path::new(p.as_ref()).is_file() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_is_dir(path: i64) -> i8 {
+    if path == 0 {
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    if std::path::Path::new(p.as_ref()).is_dir() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_copy(src: i64, dst: i64) -> i8 {
+    if src == 0 || dst == 0 {
+        set_last_error("null path in fs_copy");
+        return 0;
+    }
+    let s = unsafe { CStr::from_ptr(src as *const c_char) }.to_string_lossy();
+    let d = unsafe { CStr::from_ptr(dst as *const c_char) }.to_string_lossy();
+    match std::fs::copy(s.as_ref(), d.as_ref()) {
+        Ok(_) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_rename(src: i64, dst: i64) -> i8 {
+    if src == 0 || dst == 0 {
+        set_last_error("null path in fs_rename");
+        return 0;
+    }
+    let s = unsafe { CStr::from_ptr(src as *const c_char) }.to_string_lossy();
+    let d = unsafe { CStr::from_ptr(dst as *const c_char) }.to_string_lossy();
+    match std::fs::rename(s.as_ref(), d.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_size(path: i64) -> i64 {
+    if path == 0 {
+        set_last_error("null path in fs_size");
+        return -1;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::metadata(p.as_ref()) {
+        Ok(m) => {
+            clear_last_error();
+            m.len() as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_list_dir(path: i64) -> i64 {
+    let list = __mayon_list_new();
+    if path == 0 {
+        set_last_error("null path in fs_list_dir");
+        return list;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::read_dir(p.as_ref()) {
+        Ok(entries) => {
+            clear_last_error();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let cstr = CString::new(name).unwrap_or_else(|_| CString::new("").unwrap());
+                let s_handle = alloc_tracked_cstring(cstr);
+                __mayon_list_push(list, s_handle);
+            }
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+        }
+    }
+    list
+}
+
+#[no_mangle]
+pub extern "C" fn env_set(key: i64, val: i64) -> i8 {
+    if key == 0 || val == 0 {
+        set_last_error("null key or val in env_set");
+        return 0;
+    }
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    let v = unsafe { CStr::from_ptr(val as *const c_char) }.to_string_lossy();
+    std::env::set_var(k.as_ref(), v.as_ref());
+    clear_last_error();
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn env_remove(key: i64) -> i8 {
+    if key == 0 {
+        set_last_error("null key in env_remove");
+        return 0;
+    }
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    std::env::remove_var(k.as_ref());
+    clear_last_error();
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn env_has(key: i64) -> i8 {
+    if key == 0 {
+        return 0;
+    }
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    if std::env::var_os(k.as_ref()).is_some() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn os_cwd() -> i64 {
+    let cwd = match std::env::current_dir() {
+        Ok(p) => {
+            clear_last_error();
+            p.to_string_lossy().into_owned()
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            String::new()
+        }
+    };
+    let cstr = CString::new(cwd).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn os_chdir(path: i64) -> i8 {
+    if path == 0 {
+        set_last_error("null path in os_chdir");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::env::set_current_dir(p.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn os_name() -> i64 {
+    let cstr = CString::new(std::env::consts::OS).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn os_arch() -> i64 {
+    let cstr = CString::new(std::env::consts::ARCH).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn os_pid() -> i64 {
+    std::process::id() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn os_exit(code: i64) {
+    std::process::exit(code as i32);
+}
+
+#[no_mangle]
+pub extern "C" fn proc_run(cmd: i64) -> i64 {
+    if cmd == 0 {
+        set_last_error("null cmd in proc_run");
+        return -1;
+    }
+    let c = unsafe { CStr::from_ptr(cmd as *const c_char) }.to_string_lossy();
+    let res = if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", c.as_ref()]).status()
+    } else {
+        std::process::Command::new("sh").args(["-c", c.as_ref()]).status()
+    };
+    match res {
+        Ok(status) => {
+            clear_last_error();
+            status.code().unwrap_or(-1) as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn proc_output(cmd: i64) -> i64 {
+    if cmd == 0 {
+        set_last_error("null cmd in proc_output");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let c = unsafe { CStr::from_ptr(cmd as *const c_char) }.to_string_lossy();
+    let res = if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", c.as_ref()]).output()
+    } else {
+        std::process::Command::new("sh").args(["-c", c.as_ref()]).output()
+    };
+    let out_str = match res {
+        Ok(output) => {
+            clear_last_error();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            String::new()
+        }
+    };
+    let cstr = CString::new(out_str).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn path_join(a: i64, b: i64) -> i64 {
+    let sa = if a == 0 {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(a as *const c_char) }.to_string_lossy().into_owned()
+    };
+    let sb = if b == 0 {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(b as *const c_char) }.to_string_lossy().into_owned()
+    };
+    let joined = std::path::Path::new(&sa).join(&sb);
+    let cstr = CString::new(joined.to_string_lossy().as_ref())
+        .unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn path_basename(p: i64) -> i64 {
+    let out = if p == 0 {
+        String::new()
+    } else {
+        let sp = unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy();
+        std::path::Path::new(sp.as_ref())
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let cstr = CString::new(out).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn path_dirname(p: i64) -> i64 {
+    let out = if p == 0 {
+        String::new()
+    } else {
+        let sp = unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy();
+        std::path::Path::new(sp.as_ref())
+            .parent()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let cstr = CString::new(out).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn path_ext(p: i64) -> i64 {
+    let out = if p == 0 {
+        String::new()
+    } else {
+        let sp = unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy();
+        std::path::Path::new(sp.as_ref())
+            .extension()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let cstr = CString::new(out).unwrap_or_else(|_| CString::new("").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Multithreading Primitives
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn cpu_count() -> i64 {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as i64)
+        .unwrap_or(1)
+}
+
+#[no_mangle]
+pub extern "C" fn thread_id() -> i64 {
+    CUR_THREAD_ID.with(|id| *id)
+}
+
+#[no_mangle]
+pub extern "C" fn thread_sleep_ms(ms: i64) {
+    time_sleep_ms(ms);
+}
+
+/// Spawns a new OS thread invoking `fn_ptr(arg) -> i64`.
+/// Returns an opaque handle to be passed to `thread_join`.
+#[no_mangle]
+pub extern "C" fn thread_spawn(fn_ptr: i64, arg: i64) -> i64 {
+    if fn_ptr == 0 {
+        set_last_error("null function pointer in thread_spawn");
+        return 0;
+    }
+    // Flip to synchronized container mode before the OS thread begins executing.
+    MULTITHREADED.store(true, Ordering::SeqCst);
+    let addr = fn_ptr as usize;
+    let join_handle = std::thread::spawn(move || {
+        let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(addr) };
+        f(arg)
+    });
+    let obj = Box::new(MayonThread {
+        handle: Mutex::new(Some(join_handle)),
+    });
+    clear_last_error();
+    Box::into_raw(obj) as i64
+}
+
+/// Joins a thread spawned by `thread_spawn`, returning its `i64` result and freeing the handle.
+#[no_mangle]
+pub extern "C" fn thread_join(handle: i64) -> i64 {
+    if handle == 0 {
+        set_last_error("null handle in thread_join");
+        return 0;
+    }
+    let obj = unsafe { Box::from_raw(handle as *mut MayonThread) };
+    let mut guard = obj.handle.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.take() {
+        Some(jh) => match jh.join() {
+            Ok(val) => {
+                clear_last_error();
+                val
+            }
+            Err(_) => {
+                set_last_error("worker thread panicked");
+                0
+            }
+        },
+        None => {
+            set_last_error("thread already joined");
+            0
+        }
+    }
+}
+
+/// Returns `true` (1) if the thread has finished executing without blocking.
+#[no_mangle]
+pub extern "C" fn thread_is_finished(handle: i64) -> i8 {
+    if handle == 0 {
+        return 1;
+    }
+    let obj = unsafe { &*(handle as *const MayonThread) };
+    let guard = obj.handle.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.as_ref() {
+        Some(jh) => if jh.is_finished() { 1 } else { 0 },
+        None => 1,
+    }
+}
+
+// --- Mutex ---
+
+#[no_mangle]
+pub extern "C" fn mutex_new() -> i64 {
+    let m = Box::new(MayonMutex {
+        locked: Mutex::new(false),
+        cvar: Condvar::new(),
+    });
+    Box::into_raw(m) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn mutex_lock(handle: i64) {
+    if handle == 0 {
+        null_handle_trap("mutex", "mutex_lock");
+    }
+    let m = unsafe { &*(handle as *const MayonMutex) };
+    let mut guard = m.locked.lock().unwrap_or_else(|e| e.into_inner());
+    while *guard {
+        guard = m.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    *guard = true;
+}
+
+#[no_mangle]
+pub extern "C" fn mutex_unlock(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    let m = unsafe { &*(handle as *const MayonMutex) };
+    let mut guard = m.locked.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = false;
+    m.cvar.notify_one();
+}
+
+#[no_mangle]
+pub extern "C" fn mutex_free(handle: i64) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as *mut MayonMutex));
+        }
+    }
+}
+
+// --- AtomicInt ---
+
+#[no_mangle]
+pub extern "C" fn atomic_new(initial: i64) -> i64 {
+    let a = Box::new(AtomicI64::new(initial));
+    Box::into_raw(a) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn atomic_load(handle: i64) -> i64 {
+    if handle == 0 {
+        null_handle_trap("atomic", "atomic_load");
+    }
+    let a = unsafe { &*(handle as *const AtomicI64) };
+    a.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn atomic_store(handle: i64, val: i64) {
+    if handle == 0 {
+        null_handle_trap("atomic", "atomic_store");
+    }
+    let a = unsafe { &*(handle as *const AtomicI64) };
+    a.store(val, Ordering::SeqCst);
+}
+
+#[no_mangle]
+pub extern "C" fn atomic_add(handle: i64, delta: i64) -> i64 {
+    if handle == 0 {
+        null_handle_trap("atomic", "atomic_add");
+    }
+    let a = unsafe { &*(handle as *const AtomicI64) };
+    a.fetch_add(delta, Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn atomic_cas(handle: i64, expected: i64, new_val: i64) -> i8 {
+    if handle == 0 {
+        null_handle_trap("atomic", "atomic_cas");
+    }
+    let a = unsafe { &*(handle as *const AtomicI64) };
+    if a.compare_exchange(expected, new_val, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn atomic_free(handle: i64) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as *mut AtomicI64));
+        }
+    }
+}
+
+// --- Channel (MPMC unbounded queue) ---
+
+#[no_mangle]
+pub extern "C" fn chan_new() -> i64 {
+    let ch = Box::new(MayonChannel {
+        state: Mutex::new((VecDeque::new(), false)),
+        cvar: Condvar::new(),
+    });
+    Box::into_raw(ch) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn chan_send(handle: i64, val: i64) -> i8 {
+    if handle == 0 {
+        return 0;
+    }
+    let ch = unsafe { &*(handle as *const MayonChannel) };
+    let mut guard = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.1 {
+        set_last_error("send on closed channel");
+        return 0;
+    }
+    guard.0.push_back(val);
+    ch.cvar.notify_one();
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn chan_recv(handle: i64) -> i64 {
+    if handle == 0 {
+        null_handle_trap("channel", "chan_recv");
+    }
+    let ch = unsafe { &*(handle as *const MayonChannel) };
+    let mut guard = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(v) = guard.0.pop_front() {
+            clear_last_error();
+            return v;
+        }
+        if guard.1 {
+            set_last_error("channel closed");
+            return 0;
+        }
+        guard = ch.cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn chan_try_recv(handle: i64) -> i64 {
+    if handle == 0 {
+        set_last_error("null channel handle");
+        return 0;
+    }
+    let ch = unsafe { &*(handle as *const MayonChannel) };
+    let mut guard = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.0.pop_front() {
+        Some(v) => {
+            clear_last_error();
+            v
+        }
+        None => {
+            set_last_error("channel empty");
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn chan_len(handle: i64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let ch = unsafe { &*(handle as *const MayonChannel) };
+    let guard = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.0.len() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn chan_close(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    let ch = unsafe { &*(handle as *const MayonChannel) };
+    let mut guard = ch.state.lock().unwrap_or_else(|e| e.into_inner());
+    guard.1 = true;
+    ch.cvar.notify_all();
+}
+
+#[no_mangle]
+pub extern "C" fn chan_free(handle: i64) {
+    if handle != 0 {
+        unsafe {
+            drop(Box::from_raw(handle as *mut MayonChannel));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Built-in Multiprocessing Primitives
+// ---------------------------------------------------------------------------
+
+/// Spawns a child OS process asynchronously and returns an opaque process handle (0 on error).
+#[no_mangle]
+pub extern "C" fn proc_spawn(cmd: i64) -> i64 {
+    if cmd == 0 {
+        set_last_error("null cmd in proc_spawn");
+        return 0;
+    }
+    let c = unsafe { CStr::from_ptr(cmd as *const c_char) }.to_string_lossy();
+    let res = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", c.as_ref()])
+            .spawn()
+    } else {
+        std::process::Command::new("sh")
+            .args(["-c", c.as_ref()])
+            .spawn()
+    };
+    match res {
+        Ok(child) => {
+            let pid = child.id();
+            let obj = Box::new(MayonChild {
+                child: Mutex::new(child),
+                pid,
+            });
+            clear_last_error();
+            Box::into_raw(obj) as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+/// Returns the OS PID of a process spawned by `proc_spawn`.
+#[no_mangle]
+pub extern "C" fn proc_pid(handle: i64) -> i64 {
+    if handle == 0 {
+        return -1;
+    }
+    let obj = unsafe { &*(handle as *const MayonChild) };
+    obj.pid as i64
+}
+
+/// Blocks until the spawned child process exits, returns its exit code, and frees the handle.
+#[no_mangle]
+pub extern "C" fn proc_wait(handle: i64) -> i64 {
+    if handle == 0 {
+        set_last_error("null handle in proc_wait");
+        return -1;
+    }
+    let obj = unsafe { Box::from_raw(handle as *mut MayonChild) };
+    let mut guard = obj.child.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.wait() {
+        Ok(status) => {
+            clear_last_error();
+            status.code().unwrap_or(-1) as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    }
+}
+
+/// Non-blocking status check for a spawned child process.
+/// Returns `-2` if still running, `-1` on error, or the process exit code if exited.
+#[no_mangle]
+pub extern "C" fn proc_try_wait(handle: i64) -> i64 {
+    if handle == 0 {
+        set_last_error("null handle in proc_try_wait");
+        return -1;
+    }
+    let obj = unsafe { &*(handle as *const MayonChild) };
+    let mut guard = obj.child.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.try_wait() {
+        Ok(Some(status)) => {
+            clear_last_error();
+            status.code().unwrap_or(-1) as i64
+        }
+        Ok(None) => -2,
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    }
+}
+
+/// Terminates a running child process spawned by `proc_spawn`.
+#[no_mangle]
+pub extern "C" fn proc_kill(handle: i64) -> i8 {
+    if handle == 0 {
+        set_last_error("null handle in proc_kill");
+        return 0;
+    }
+    let obj = unsafe { &*(handle as *const MayonChild) };
+    let mut guard = obj.child.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.kill() {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+// ============================================================================
+// JSON (zero-dependency recursive-descent parser & serializer)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<JsonVal>),
+    Object(Vec<(String, JsonVal)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        let &b = self
+            .bytes
+            .get(self.pos)
+            .ok_or_else(|| "unexpected end of JSON".to_string())?;
+        match b {
+            b'n' => {
+                if self.bytes[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("invalid literal in JSON".to_string())
+                }
+            }
+            b't' => {
+                if self.bytes[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool(true))
+                } else {
+                    Err("invalid literal in JSON".to_string())
+                }
+            }
+            b'f' => {
+                if self.bytes[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err("invalid literal in JSON".to_string())
+                }
+            }
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b'[' => self.parse_array(),
+            b'{' => self.parse_object(),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => Err(format!("unexpected byte '{}' in JSON", b as char)),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err("expected '\"'".to_string());
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated escape in JSON string".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000C}'),
+                        other => out.push(other as char),
+                    }
+                }
+                _ => {
+                    // Preserve UTF-8 sequences
+                    self.pos -= 1;
+                    let rest = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated JSON string".to_string())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            self.pos += 1;
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            is_float = true;
+            self.pos += 1;
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos])
+            .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
+        if is_float {
+            s.parse::<f64>()
+                .map(JsonVal::Float)
+                .map_err(|_| format!("invalid JSON float '{}'", s))
+        } else {
+            s.parse::<i64>()
+                .map(JsonVal::Int)
+                .map_err(|_| format!("invalid JSON int '{}'", s))
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '['
+        let mut elems = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Array(elems));
+        }
+        loop {
+            elems.push(self.parse_val()?);
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Array(elems));
+                }
+                _ => return Err("expected ',' or ']' in JSON array".to_string()),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonVal, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_str()?;
+            self.skip_ws();
+            if self.bytes.get(self.pos) != Some(&b':') {
+                return Err("expected ':' after JSON object key".to_string());
+            }
+            self.pos += 1;
+            let val = self.parse_val()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.bytes.get(self.pos) {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Object(entries));
+                }
+                _ => return Err("expected ',' or '}' in JSON object".to_string()),
+            }
+        }
+    }
+}
+
+fn json_escape_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_write(val: &JsonVal, out: &mut String) {
+    match val {
+        JsonVal::Null => out.push_str("null"),
+        JsonVal::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonVal::Int(n) => out.push_str(&n.to_string()),
+        JsonVal::Float(f) => out.push_str(&f.to_string()),
+        JsonVal::Str(s) => json_escape_str(s, out),
+        JsonVal::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_write(item, out);
+            }
+            out.push(']');
+        }
+        JsonVal::Object(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                json_escape_str(k, out);
+                out.push(':');
+                json_write(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn json_find<'a>(val: &'a JsonVal, key: &str) -> Option<&'a JsonVal> {
+    if let JsonVal::Object(entries) = val {
+        entries.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+    } else {
+        None
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_parse(src: i64) -> i64 {
+    if src == 0 {
+        set_last_error("json_parse: null string");
+        return 0;
+    }
+    let s = unsafe { CStr::from_ptr(src as *const c_char) }.to_string_lossy();
+    let mut parser = JsonParser::new(&s);
+    match parser.parse_val() {
+        Ok(val) => {
+            parser.skip_ws();
+            if parser.pos != parser.bytes.len() {
+                set_last_error("json_parse: trailing characters after JSON value");
+                return 0;
+            }
+            clear_last_error();
+            Box::into_raw(Box::new(val)) as i64
+        }
+        Err(e) => {
+            set_last_error(e);
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_is_valid(src: i64) -> i8 {
+    if src == 0 {
+        return 0;
+    }
+    let s = unsafe { CStr::from_ptr(src as *const c_char) }.to_string_lossy();
+    let mut parser = JsonParser::new(&s);
+    match parser.parse_val() {
+        Ok(_) => {
+            parser.skip_ws();
+            if parser.pos == parser.bytes.len() {
+                1
+            } else {
+                0
+            }
+        }
+        Err(_) => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_has(h: i64, key: i64) -> i8 {
+    if h == 0 || key == 0 {
+        return 0;
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    if json_find(val, &k).is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_get_str(h: i64, key: i64) -> i64 {
+    if h == 0 || key == 0 {
+        set_last_error("json_get_str: null handle or key");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    match json_find(val, &k) {
+        Some(JsonVal::Str(s)) => {
+            clear_last_error();
+            alloc_tracked_cstring(CString::new(s.as_str()).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        _ => {
+            set_last_error(format!("json_get_str: missing or non-string key '{}'", k));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_get_int(h: i64, key: i64) -> i64 {
+    if h == 0 || key == 0 {
+        return 0;
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    match json_find(val, &k) {
+        Some(JsonVal::Int(n)) => *n,
+        Some(JsonVal::Float(f)) => *f as i64,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_get_float(h: i64, key: i64) -> f64 {
+    if h == 0 || key == 0 {
+        return 0.0;
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    match json_find(val, &k) {
+        Some(JsonVal::Float(f)) => *f,
+        Some(JsonVal::Int(n)) => *n as f64,
+        _ => 0.0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_get_bool(h: i64, key: i64) -> i8 {
+    if h == 0 || key == 0 {
+        return 0;
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }.to_string_lossy();
+    match json_find(val, &k) {
+        Some(JsonVal::Bool(true)) => 1,
+        _ => 0,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_stringify(h: i64) -> i64 {
+    if h == 0 {
+        return alloc_tracked_cstring(CString::new("null").unwrap());
+    }
+    let val = unsafe { &*(h as *const JsonVal) };
+    let mut out = String::new();
+    json_write(val, &mut out);
+    alloc_tracked_cstring(CString::new(out).unwrap_or_else(|_| CString::new("null").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn json_obj_new() -> i64 {
+    Box::into_raw(Box::new(JsonVal::Object(Vec::new()))) as i64
+}
+
+fn json_obj_set(h: i64, key: i64, val: JsonVal) {
+    if h == 0 || key == 0 {
+        return;
+    }
+    let obj = unsafe { &mut *(h as *mut JsonVal) };
+    let k = unsafe { CStr::from_ptr(key as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    if let JsonVal::Object(entries) = obj {
+        if let Some(existing) = entries.iter_mut().find(|(ek, _)| ek == &k) {
+            existing.1 = val;
+        } else {
+            entries.push((k, val));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn json_obj_set_str(h: i64, key: i64, val: i64) {
+    let s = if val == 0 {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(val as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    json_obj_set(h, key, JsonVal::Str(s));
+}
+
+#[no_mangle]
+pub extern "C" fn json_obj_set_int(h: i64, key: i64, val: i64) {
+    json_obj_set(h, key, JsonVal::Int(val));
+}
+
+#[no_mangle]
+pub extern "C" fn json_obj_set_bool(h: i64, key: i64, val: i8) {
+    json_obj_set(h, key, JsonVal::Bool(val != 0));
+}
+
+#[no_mangle]
+pub extern "C" fn json_free(h: i64) {
+    if h != 0 {
+        unsafe {
+            drop(Box::from_raw(h as *mut JsonVal));
+        }
+    }
+}
+
+// ============================================================================
+// TCP & HTTP (std::net)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn net_tcp_listen(addr: i64) -> i64 {
+    if addr == 0 {
+        set_last_error("net_tcp_listen: null address");
+        return 0;
+    }
+    let a = unsafe { CStr::from_ptr(addr as *const c_char) }.to_string_lossy();
+    match std::net::TcpListener::bind(a.as_ref()) {
+        Ok(listener) => {
+            clear_last_error();
+            Box::into_raw(Box::new(listener)) as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_tcp_listen: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_local_port(listener: i64) -> i64 {
+    if listener == 0 {
+        return -1;
+    }
+    let l = unsafe { &*(listener as *const std::net::TcpListener) };
+    l.local_addr().map(|a| a.port() as i64).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_accept(listener: i64) -> i64 {
+    if listener == 0 {
+        set_last_error("net_tcp_accept: null listener");
+        return 0;
+    }
+    let l = unsafe { &*(listener as *const std::net::TcpListener) };
+    match l.accept() {
+        Ok((stream, _)) => {
+            clear_last_error();
+            Box::into_raw(Box::new(stream)) as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_tcp_accept: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_connect(addr: i64) -> i64 {
+    if addr == 0 {
+        set_last_error("net_tcp_connect: null address");
+        return 0;
+    }
+    let a = unsafe { CStr::from_ptr(addr as *const c_char) }.to_string_lossy();
+    match std::net::TcpStream::connect(a.as_ref()) {
+        Ok(stream) => {
+            clear_last_error();
+            Box::into_raw(Box::new(stream)) as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_tcp_connect: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_write(stream: i64, data: i64) -> i64 {
+    use std::io::Write;
+    if stream == 0 || data == 0 {
+        return -1;
+    }
+    let s = unsafe { &mut *(stream as *mut std::net::TcpStream) };
+    let bytes = unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes();
+    match s.write(bytes) {
+        Ok(n) => {
+            let _ = s.flush();
+            clear_last_error();
+            n as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_tcp_write: {}", e));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_read(stream: i64, max_bytes: i64) -> i64 {
+    use std::io::Read;
+    if stream == 0 || max_bytes <= 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let s = unsafe { &mut *(stream as *mut std::net::TcpStream) };
+    let cap = (max_bytes as usize).min(16 * 1024 * 1024);
+    let mut buf = vec![0u8; cap];
+    match s.read(&mut buf) {
+        Ok(n) => {
+            clear_last_error();
+            buf.truncate(n);
+            let text = String::from_utf8_lossy(&buf);
+            alloc_tracked_cstring(
+                CString::new(text.as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+            )
+        }
+        Err(e) => {
+            set_last_error(format!("net_tcp_read: {}", e));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_close(stream: i64) {
+    if stream != 0 {
+        unsafe {
+            drop(Box::from_raw(stream as *mut std::net::TcpStream));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_tcp_listener_close(listener: i64) {
+    if listener != 0 {
+        unsafe {
+            drop(Box::from_raw(listener as *mut std::net::TcpListener));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn http_get(url: i64) -> i64 {
+    use std::io::{Read, Write};
+    if url == 0 {
+        set_last_error("http_get: null url");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let raw = unsafe { CStr::from_ptr(url as *const c_char) }.to_string_lossy();
+    let rest = raw.strip_prefix("http://").unwrap_or(raw.as_ref());
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:80", host_port)
+    };
+    let mut stream = match std::net::TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("http_get connect: {}", e));
+            return alloc_tracked_cstring(CString::new("").unwrap());
+        }
+    };
+    let req = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        path, host_port
+    );
+    if let Err(e) = stream.write_all(req.as_bytes()) {
+        set_last_error(format!("http_get write: {}", e));
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let mut resp = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut resp) {
+        set_last_error(format!("http_get read: {}", e));
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    clear_last_error();
+    let text = String::from_utf8_lossy(&resp);
+    let body = match text.find("\r\n\r\n") {
+        Some(idx) => &text[idx + 4..],
+        None => text.as_ref(),
+    };
+    alloc_tracked_cstring(CString::new(body).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn http_respond(stream: i64, status: i64, content_type: i64, body: i64) -> i64 {
+    use std::io::Write;
+    if stream == 0 {
+        return -1;
+    }
+    let s = unsafe { &mut *(stream as *mut std::net::TcpStream) };
+    let ct = if content_type == 0 {
+        "text/plain".to_string()
+    } else {
+        unsafe { CStr::from_ptr(content_type as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let body_bytes = if body == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(body as *const c_char) }.to_bytes()
+    };
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        500 => "Internal Server Error",
+        _ => "OK",
+    };
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status,
+        reason,
+        ct,
+        body_bytes.len()
+    );
+    if s.write_all(header.as_bytes()).is_err() || s.write_all(body_bytes).is_err() {
+        return -1;
+    }
+    let _ = s.flush();
+    (header.len() + body_bytes.len()) as i64
+}
+
+// ============================================================================
+// Streaming File Handling (Python-like `io` & recursive `fs`)
+// ============================================================================
+
+struct MayonFile {
+    file: std::fs::File,
+}
+
+#[no_mangle]
+pub extern "C" fn io_open(path: i64, mode: i64) -> i64 {
+    if path == 0 || mode == 0 {
+        set_last_error("io_open: null path or mode");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    let m = unsafe { CStr::from_ptr(mode as *const c_char) }.to_string_lossy();
+    let mut opts = std::fs::OpenOptions::new();
+    match m.as_ref() {
+        "r" => {
+            opts.read(true);
+        }
+        "w" => {
+            opts.write(true).create(true).truncate(true);
+        }
+        "a" => {
+            opts.write(true).create(true).append(true);
+        }
+        "r+" => {
+            opts.read(true).write(true);
+        }
+        "w+" => {
+            opts.read(true).write(true).create(true).truncate(true);
+        }
+        "a+" => {
+            opts.read(true).write(true).create(true).append(true);
+        }
+        other => {
+            set_last_error(format!("io_open: unsupported mode '{}'", other));
+            return 0;
+        }
+    }
+    match opts.open(p.as_ref()) {
+        Ok(file) => {
+            clear_last_error();
+            Box::into_raw(Box::new(MayonFile { file })) as i64
+        }
+        Err(e) => {
+            set_last_error(format!("io_open: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_read(f: i64) -> i64 {
+    use std::io::Read;
+    if f == 0 {
+        set_last_error("io_read: null file handle");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    let mut buf = Vec::new();
+    match mf.file.read_to_end(&mut buf) {
+        Ok(_) => {
+            clear_last_error();
+            let text = String::from_utf8_lossy(&buf);
+            alloc_tracked_cstring(
+                CString::new(text.as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+            )
+        }
+        Err(e) => {
+            set_last_error(format!("io_read: {}", e));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_read_n(f: i64, n: i64) -> i64 {
+    use std::io::Read;
+    if f == 0 || n <= 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    let cap = (n as usize).min(64 * 1024 * 1024);
+    let mut buf = vec![0u8; cap];
+    match mf.file.read(&mut buf) {
+        Ok(read_len) => {
+            clear_last_error();
+            buf.truncate(read_len);
+            let text = String::from_utf8_lossy(&buf);
+            alloc_tracked_cstring(
+                CString::new(text.as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+            )
+        }
+        Err(e) => {
+            set_last_error(format!("io_read_n: {}", e));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_readline(f: i64) -> i64 {
+    use std::io::Read;
+    if f == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match mf.file.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                line.push(byte[0]);
+            }
+            Err(e) => {
+                set_last_error(format!("io_readline: {}", e));
+                return alloc_tracked_cstring(CString::new("").unwrap());
+            }
+        }
+    }
+    if line.last() == Some(&b'\r') {
+        line.pop();
+    }
+    clear_last_error();
+    let text = String::from_utf8_lossy(&line);
+    alloc_tracked_cstring(
+        CString::new(text.as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn io_readlines(f: i64) -> i64 {
+    use std::io::Read;
+    let list = __mayon_list_new();
+    __mayon_list_set_elem_drop(list, __mayon_str_free as *const () as usize as i64);
+    if f == 0 {
+        return list;
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    let mut buf = Vec::new();
+    if let Err(e) = mf.file.read_to_end(&mut buf) {
+        set_last_error(format!("io_readlines: {}", e));
+        return list;
+    }
+    clear_last_error();
+    let text = String::from_utf8_lossy(&buf);
+    for l in text.lines() {
+        let cs = alloc_tracked_cstring(CString::new(l).unwrap_or_else(|_| CString::new("").unwrap()));
+        __mayon_list_push(list, cs);
+    }
+    list
+}
+
+#[no_mangle]
+pub extern "C" fn io_write(f: i64, data: i64) -> i64 {
+    use std::io::Write;
+    if f == 0 || data == 0 {
+        return -1;
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    let bytes = unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes();
+    match mf.file.write(bytes) {
+        Ok(n) => {
+            clear_last_error();
+            n as i64
+        }
+        Err(e) => {
+            set_last_error(format!("io_write: {}", e));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_flush(f: i64) -> i8 {
+    use std::io::Write;
+    if f == 0 {
+        return 0;
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    match mf.file.flush() {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(format!("io_flush: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_seek(f: i64, offset: i64) -> i64 {
+    use std::io::{Seek, SeekFrom};
+    if f == 0 || offset < 0 {
+        return -1;
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    match mf.file.seek(SeekFrom::Start(offset as u64)) {
+        Ok(pos) => {
+            clear_last_error();
+            pos as i64
+        }
+        Err(e) => {
+            set_last_error(format!("io_seek: {}", e));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn io_tell(f: i64) -> i64 {
+    use std::io::Seek;
+    if f == 0 {
+        return -1;
+    }
+    let mf = unsafe { &mut *(f as *mut MayonFile) };
+    mf.file.stream_position().map(|p| p as i64).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn io_close(f: i64) {
+    if f != 0 {
+        unsafe {
+            drop(Box::from_raw(f as *mut MayonFile));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_mkdir_all(path: i64) -> i8 {
+    if path == 0 {
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::create_dir_all(p.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(format!("fs_mkdir_all: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_remove_all(path: i64) -> i8 {
+    if path == 0 {
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    let p_ref = std::path::Path::new(p.as_ref());
+    let res = if p_ref.is_dir() {
+        std::fs::remove_dir_all(p_ref)
+    } else {
+        std::fs::remove_file(p_ref)
+    };
+    match res {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(format!("fs_remove_all: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fs_read_lines(path: i64) -> i64 {
+    let list = __mayon_list_new();
+    __mayon_list_set_elem_drop(list, __mayon_str_free as *const () as usize as i64);
+    if path == 0 {
+        return list;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    match std::fs::read_to_string(p.as_ref()) {
+        Ok(content) => {
+            clear_last_error();
+            for line in content.lines() {
+                let cs = alloc_tracked_cstring(
+                    CString::new(line).unwrap_or_else(|_| CString::new("").unwrap()),
+                );
+                __mayon_list_push(list, cs);
+            }
+            list
+        }
+        Err(e) => {
+            set_last_error(format!("fs_read_lines: {}", e));
+            list
+        }
+    }
+}
+
+// ============================================================================
+// Extended OS, Time & Tempfile Packages (Phase 2)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn os_argc() -> i64 {
+    std::env::args().count() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn os_argv(idx: i64) -> i64 {
+    if idx < 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let val = std::env::args().nth(idx as usize).unwrap_or_default();
+    alloc_tracked_cstring(CString::new(val).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn os_args() -> i64 {
+    let list = __mayon_list_new();
+    __mayon_list_set_elem_drop(list, __mayon_str_free as *const () as usize as i64);
+    for arg in std::env::args() {
+        let cs = alloc_tracked_cstring(CString::new(arg).unwrap_or_else(|_| CString::new("").unwrap()));
+        __mayon_list_push(list, cs);
+    }
+    list
+}
+
+#[no_mangle]
+pub extern "C" fn os_home_dir() -> i64 {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    alloc_tracked_cstring(CString::new(home).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn path_abs(p: i64) -> i64 {
+    if p == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let s = unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy();
+    let path = std::path::Path::new(s.as_ref());
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    alloc_tracked_cstring(
+        CString::new(abs.to_string_lossy().as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn path_is_abs(p: i64) -> i8 {
+    if p == 0 {
+        return 0;
+    }
+    let s = unsafe { CStr::from_ptr(p as *const c_char) }.to_string_lossy();
+    if std::path::Path::new(s.as_ref()).is_absolute() {
+        1
+    } else {
+        0
+    }
+}
+
+fn monotonic_origin() -> &'static std::time::Instant {
+    static ORIGIN: OnceLock<std::time::Instant> = OnceLock::new();
+    ORIGIN.get_or_init(std::time::Instant::now)
+}
+
+#[no_mangle]
+pub extern "C" fn time_now_sec() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+#[no_mangle]
+pub extern "C" fn time_sleep_sec(secs: f64) {
+    if secs > 0.0 && secs.is_finite() {
+        std::thread::sleep(std::time::Duration::from_secs_f64(secs));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn time_monotonic_ms() -> i64 {
+    monotonic_origin().elapsed().as_millis() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn time_monotonic_ns() -> i64 {
+    monotonic_origin().elapsed().as_nanos() as i64
+}
+
+#[no_mangle]
+pub extern "C" fn time_perf_counter() -> f64 {
+    monotonic_origin().elapsed().as_secs_f64()
+}
+
+fn utc_components(ts_sec: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = ts_sec.div_euclid(86_400);
+    let rem = ts_sec.rem_euclid(86_400) as u32;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant's civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if month <= 2 { 1 } else { 0 };
+    (year, month, day, hour, min, sec)
+}
+
+#[no_mangle]
+pub extern "C" fn time_utc_iso() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let (y, m, d, hh, mm, ss) = utc_components(secs);
+    let iso = format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hh, mm, ss);
+    alloc_tracked_cstring(CString::new(iso).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn time_format_utc(ts_sec: i64, fmt: i64) -> i64 {
+    let fmt_str = if fmt == 0 {
+        "%Y-%m-%dT%H:%M:%SZ".to_string()
+    } else {
+        unsafe { CStr::from_ptr(fmt as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let (y, m, d, hh, mm, ss) = utc_components(ts_sec);
+    let formatted = fmt_str
+        .replace("%Y", &format!("{:04}", y))
+        .replace("%m", &format!("{:02}", m))
+        .replace("%d", &format!("{:02}", d))
+        .replace("%H", &format!("{:02}", hh))
+        .replace("%M", &format!("{:02}", mm))
+        .replace("%S", &format!("{:02}", ss));
+    alloc_tracked_cstring(
+        CString::new(formatted).unwrap_or_else(|_| CString::new("").unwrap()),
+    )
+}
+
+fn next_temp_id() -> u64 {
+    use std::sync::atomic::AtomicU64;
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+    TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+#[no_mangle]
+pub extern "C" fn tempfile_gettempdir() -> i64 {
+    let dir = std::env::temp_dir();
+    alloc_tracked_cstring(
+        CString::new(dir.to_string_lossy().as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn tempfile_mkstemp(prefix: i64, suffix: i64) -> i64 {
+    let pre = if prefix == 0 {
+        "mayon_".to_string()
+    } else {
+        unsafe { CStr::from_ptr(prefix as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let suf = if suffix == 0 {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(suffix as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let id = next_temp_id();
+        let candidate = dir.join(format!("{}{}_{}{}", pre, pid, id, suf));
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .is_ok()
+        {
+            clear_last_error();
+            return alloc_tracked_cstring(
+                CString::new(candidate.to_string_lossy().as_ref())
+                    .unwrap_or_else(|_| CString::new("").unwrap()),
+            );
+        }
+    }
+    set_last_error("tempfile_mkstemp: failed to create unique temp file");
+    alloc_tracked_cstring(CString::new("").unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn tempfile_mkdtemp(prefix: i64) -> i64 {
+    let pre = if prefix == 0 {
+        "mayon_dir_".to_string()
+    } else {
+        unsafe { CStr::from_ptr(prefix as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let dir = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let id = next_temp_id();
+        let candidate = dir.join(format!("{}{}_{}", pre, pid, id));
+        if !candidate.exists() && std::fs::create_dir(&candidate).is_ok() {
+            clear_last_error();
+            return alloc_tracked_cstring(
+                CString::new(candidate.to_string_lossy().as_ref())
+                    .unwrap_or_else(|_| CString::new("").unwrap()),
+            );
+        }
+    }
+    set_last_error("tempfile_mkdtemp: failed to create unique temp directory");
+    alloc_tracked_cstring(CString::new("").unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn tempfile_write_temp(prefix: i64, suffix: i64, content: i64) -> i64 {
+    let path_ptr = tempfile_mkstemp(prefix, suffix);
+    let p = unsafe { CStr::from_ptr(path_ptr as *const c_char) }.to_string_lossy();
+    if p.is_empty() {
+        return path_ptr;
+    }
+    let bytes = if content == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(content as *const c_char) }.to_bytes()
+    };
+    if let Err(e) = std::fs::write(p.as_ref(), bytes) {
+        set_last_error(format!("tempfile_write_temp: {}", e));
+    }
+    path_ptr
+}
+
+#[no_mangle]
+pub extern "C" fn tempfile_cleanup(path: i64) -> i8 {
+    fs_remove_all(path)
+}
+
+// ============================================================================
+// Extended Network Package: TCP Timeouts, UDP, DNS & HTTP POST (Phase 3)
+// ============================================================================
+
+#[no_mangle]
+pub extern "C" fn net_tcp_set_timeout_ms(stream: i64, ms: i64) -> i8 {
+    if stream == 0 {
+        return 0;
+    }
+    let s = unsafe { &*(stream as *const std::net::TcpStream) };
+    let dur = if ms <= 0 {
+        None
+    } else {
+        Some(std::time::Duration::from_millis(ms as u64))
+    };
+    if s.set_read_timeout(dur).is_ok() && s.set_write_timeout(dur).is_ok() {
+        clear_last_error();
+        1
+    } else {
+        set_last_error("net_tcp_set_timeout_ms: failed to set socket timeout");
+        0
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_udp_bind(addr: i64) -> i64 {
+    if addr == 0 {
+        set_last_error("net_udp_bind: null address");
+        return 0;
+    }
+    let a = unsafe { CStr::from_ptr(addr as *const c_char) }.to_string_lossy();
+    match std::net::UdpSocket::bind(a.as_ref()) {
+        Ok(sock) => {
+            clear_last_error();
+            Box::into_raw(Box::new(sock)) as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_udp_bind: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_udp_local_port(sock: i64) -> i64 {
+    if sock == 0 {
+        return -1;
+    }
+    let u = unsafe { &*(sock as *const std::net::UdpSocket) };
+    u.local_addr().map(|a| a.port() as i64).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn net_udp_send_to(sock: i64, addr: i64, data: i64) -> i64 {
+    if sock == 0 || addr == 0 || data == 0 {
+        return -1;
+    }
+    let u = unsafe { &*(sock as *const std::net::UdpSocket) };
+    let a = unsafe { CStr::from_ptr(addr as *const c_char) }.to_string_lossy();
+    let bytes = unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes();
+    match u.send_to(bytes, a.as_ref()) {
+        Ok(n) => {
+            clear_last_error();
+            n as i64
+        }
+        Err(e) => {
+            set_last_error(format!("net_udp_send_to: {}", e));
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_udp_recv_from(sock: i64, max_bytes: i64) -> i64 {
+    if sock == 0 || max_bytes <= 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let u = unsafe { &*(sock as *const std::net::UdpSocket) };
+    let cap = (max_bytes as usize).min(65536);
+    let mut buf = vec![0u8; cap];
+    match u.recv_from(&mut buf) {
+        Ok((n, _)) => {
+            clear_last_error();
+            buf.truncate(n);
+            let text = String::from_utf8_lossy(&buf);
+            alloc_tracked_cstring(
+                CString::new(text.as_ref()).unwrap_or_else(|_| CString::new("").unwrap()),
+            )
+        }
+        Err(e) => {
+            set_last_error(format!("net_udp_recv_from: {}", e));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_udp_close(sock: i64) {
+    if sock != 0 {
+        unsafe {
+            drop(Box::from_raw(sock as *mut std::net::UdpSocket));
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn net_dns_lookup(host: i64) -> i64 {
+    use std::net::ToSocketAddrs;
+    if host == 0 {
+        set_last_error("net_dns_lookup: null host");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let h = unsafe { CStr::from_ptr(host as *const c_char) }.to_string_lossy();
+    let target = if h.contains(':') {
+        h.into_owned()
+    } else {
+        format!("{}:0", h)
+    };
+    match target.to_socket_addrs() {
+        Ok(mut addrs) => {
+            if let Some(addr) = addrs.next() {
+                clear_last_error();
+                let ip = addr.ip().to_string();
+                alloc_tracked_cstring(CString::new(ip).unwrap_or_else(|_| CString::new("").unwrap()))
+            } else {
+                set_last_error("net_dns_lookup: no addresses resolved");
+                alloc_tracked_cstring(CString::new("").unwrap())
+            }
+        }
+        Err(e) => {
+            set_last_error(format!("net_dns_lookup: {}", e));
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn http_post(url: i64, content_type: i64, body: i64) -> i64 {
+    use std::io::{Read, Write};
+    if url == 0 {
+        set_last_error("http_post: null url");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let raw = unsafe { CStr::from_ptr(url as *const c_char) }.to_string_lossy();
+    let rest = raw.strip_prefix("http://").unwrap_or(raw.as_ref());
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{}:80", host_port)
+    };
+    let ct = if content_type == 0 {
+        "application/json".to_string()
+    } else {
+        unsafe { CStr::from_ptr(content_type as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    let body_bytes = if body == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(body as *const c_char) }.to_bytes()
+    };
+    let mut stream = match std::net::TcpStream::connect(&addr) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(format!("http_post connect: {}", e));
+            return alloc_tracked_cstring(CString::new("").unwrap());
+        }
+    };
+    let mut req_buf = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        path,
+        host_port,
+        ct,
+        body_bytes.len()
+    )
+    .into_bytes();
+    req_buf.extend_from_slice(body_bytes);
+    if stream.write_all(&req_buf).is_err() {
+        set_last_error("http_post: write failed");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let mut resp = Vec::new();
+    if let Err(e) = stream.read_to_end(&mut resp) {
+        set_last_error(format!("http_post read: {}", e));
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    clear_last_error();
+    let text = String::from_utf8_lossy(&resp);
+    let resp_body = match text.find("\r\n\r\n") {
+        Some(idx) => &text[idx + 4..],
+        None => text.as_ref(),
+    };
+    alloc_tracked_cstring(CString::new(resp_body).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+// ============================================================================
+// Interactive Source-Level Debugger (`mayon debug` / `breakpoint()`)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct DebugFrame {
+    fn_name: String,
+    line: i64,
+    locals: Vec<(String, i64, i64)>, // (name, type_tag: 0=int,1=float,2=bool,3=str,4=handle, raw_i64)
+}
+
+#[derive(Default)]
+struct DebugState {
+    enabled: bool,
+    step_mode: bool,
+    breakpoints: HashSet<i64>,
+    source_path: String,
+    source_lines: Vec<String>,
+    frames: Vec<DebugFrame>,
+    script: VecDeque<String>,
+    output_log: Vec<String>,
+}
+
+fn dbg_state() -> &'static Mutex<DebugState> {
+    static STATE: OnceLock<Mutex<DebugState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DebugState::default()))
+}
+
+pub fn dbg_configure(path: &str, source: &str, start_paused: bool) {
+    if let Ok(mut st) = dbg_state().lock() {
+        st.enabled = true;
+        st.step_mode = start_paused;
+        st.source_path = path.to_string();
+        st.source_lines = source.lines().map(|l| l.to_string()).collect();
+        st.frames.clear();
+    }
+}
+
+pub fn dbg_reset() {
+    if let Ok(mut st) = dbg_state().lock() {
+        st.enabled = false;
+        st.step_mode = false;
+        st.breakpoints.clear();
+        st.frames.clear();
+        st.script.clear();
+    }
+}
+
+pub fn dbg_set_script(cmds: Vec<String>) {
+    if let Ok(mut st) = dbg_state().lock() {
+        st.script = cmds.into_iter().collect();
+        st.output_log.clear();
+    }
+}
+
+pub fn dbg_take_output() -> Vec<String> {
+    if let Ok(mut st) = dbg_state().lock() {
+        std::mem::take(&mut st.output_log)
+    } else {
+        Vec::new()
+    }
+}
+
+fn dbg_format_val(type_tag: i64, raw: i64) -> String {
+    match type_tag {
+        0 => raw.to_string(),
+        1 => format!("{}", f64::from_bits(raw as u64)),
+        2 => {
+            if raw != 0 {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        3 => {
+            if raw == 0 {
+                "\"\"".to_string()
+            } else {
+                let s = unsafe { CStr::from_ptr(raw as *const c_char) }.to_string_lossy();
+                format!("{:?}", s.as_ref())
+            }
+        }
+        _ => format!("<handle 0x{:x}>", raw),
+    }
+}
+
+fn dbg_emit(st: &mut DebugState, msg: impl Into<String>) {
+    let s = msg.into();
+    if st.script.is_empty() && st.output_log.is_empty() {
+        println!("{}", s);
+    } else {
+        st.output_log.push(s);
+    }
+}
+
+fn dbg_pause_loop(line: i64, col: i64) {
+    use std::io::{BufRead, Write};
+    loop {
+        let (prompt_hdr, has_script, next_cmd) = {
+            let mut st = dbg_state().lock().unwrap_or_else(|e| e.into_inner());
+            let fn_name = st
+                .frames
+                .last()
+                .map(|f| f.fn_name.as_str())
+                .unwrap_or("<main>");
+            let src_line = st
+                .source_lines
+                .get((line.saturating_sub(1)) as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let hdr = format!(
+                "> {}({}:{}) in {}\n  {}",
+                st.source_path, line, col, fn_name, src_line
+            );
+            let scripted = st.script.pop_front();
+            let is_scripted = scripted.is_some() || !st.output_log.is_empty();
+            (hdr, is_scripted, scripted)
+        };
+
+        let cmd_line = if let Some(cmd) = next_cmd {
+            cmd
+        } else if has_script {
+            return;
+        } else {
+            println!("{}", prompt_hdr);
+            print!("(mdb) ");
+            let _ = std::io::stdout().flush();
+            let mut input = String::new();
+            let stdin = std::io::stdin();
+            if stdin.lock().read_line(&mut input).unwrap_or(0) == 0 {
+                return;
+            }
+            input.trim().to_string()
+        };
+
+        let mut parts = cmd_line.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+
+        let mut st = dbg_state().lock().unwrap_or_else(|e| e.into_inner());
+        match cmd {
+            "c" | "continue" => {
+                st.step_mode = false;
+                return;
+            }
+            "n" | "next" | "s" | "step" | "" => {
+                st.step_mode = true;
+                return;
+            }
+            "b" | "break" => {
+                if let Ok(bp) = arg.parse::<i64>() {
+                    st.breakpoints.insert(bp);
+                    dbg_emit(&mut st, format!("Breakpoint set at line {}", bp));
+                } else {
+                    dbg_emit(&mut st, "Usage: b <line>");
+                }
+            }
+            "d" | "delete" => {
+                if let Ok(bp) = arg.parse::<i64>() {
+                    st.breakpoints.remove(&bp);
+                    dbg_emit(&mut st, format!("Breakpoint removed at line {}", bp));
+                } else {
+                    dbg_emit(&mut st, "Usage: d <line>");
+                }
+            }
+            "l" | "list" => {
+                let start = line.saturating_sub(3).max(1) as usize;
+                let end = (line as usize + 3).min(st.source_lines.len());
+                let mut listing = String::new();
+                for ln in start..=end {
+                    let marker = if ln as i64 == line { "->" } else { "  " };
+                    listing.push_str(&format!(
+                        "{} {:>4} | {}\n",
+                        marker,
+                        ln,
+                        st.source_lines.get(ln - 1).map(|s| s.as_str()).unwrap_or("")
+                    ));
+                }
+                dbg_emit(&mut st, listing.trim_end().to_string());
+            }
+            "p" | "print" => {
+                if arg.is_empty() {
+                    dbg_emit(&mut st, "Usage: p <var>");
+                } else if let Some(frame) = st.frames.last() {
+                    if let Some((_, tag, raw)) = frame.locals.iter().rev().find(|(n, _, _)| n == arg)
+                    {
+                        let val_str = dbg_format_val(*tag, *raw);
+                        dbg_emit(&mut st, format!("{} = {}", arg, val_str));
+                    } else {
+                        dbg_emit(&mut st, format!("variable '{}' not found in frame", arg));
+                    }
+                }
+            }
+            "locals" => {
+                if let Some(frame) = st.frames.last() {
+                    let mut out = String::new();
+                    for (n, tag, raw) in &frame.locals {
+                        out.push_str(&format!("{} = {}\n", n, dbg_format_val(*tag, *raw)));
+                    }
+                    dbg_emit(&mut st, out.trim_end().to_string());
+                }
+            }
+            "bt" | "where" => {
+                let bt: Vec<String> = st
+                    .frames
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .map(|(i, f)| format!("#{} {} at line {}", i, f.fn_name, f.line))
+                    .collect();
+                dbg_emit(&mut st, bt.join("\n"));
+            }
+            "h" | "help" => {
+                dbg_emit(
+                    &mut st,
+                    "Commands: b <line>, d <line>, n/s (step), c (continue), l (list), p <var>, locals, bt, q (quit)",
+                );
+            }
+            "q" | "quit" => {
+                st.enabled = false;
+                st.step_mode = false;
+                if st.script.is_empty() && st.output_log.is_empty() {
+                    drop(st);
+                    std::process::exit(0);
+                }
+                return;
+            }
+            other => {
+                dbg_emit(&mut st, format!("unknown command '{}' (type 'h' for help)", other));
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_dbg_enter(fn_name: i64, line: i64) {
+    let name = if fn_name == 0 {
+        "<fn>".to_string()
+    } else {
+        unsafe { CStr::from_ptr(fn_name as *const c_char) }
+            .to_string_lossy()
+            .into_owned()
+    };
+    if let Ok(mut st) = dbg_state().lock() {
+        if !st.enabled {
+            return;
+        }
+        st.frames.push(DebugFrame {
+            fn_name: name,
+            line,
+            locals: Vec::new(),
+        });
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_dbg_exit() {
+    if let Ok(mut st) = dbg_state().lock() {
+        if st.enabled {
+            st.frames.pop();
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_dbg_set_local(name: i64, type_tag: i64, val: i64) {
+    if name == 0 {
+        return;
+    }
+    let var_name = unsafe { CStr::from_ptr(name as *const c_char) }
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut st) = dbg_state().lock() {
+        if !st.enabled {
+            return;
+        }
+        if let Some(frame) = st.frames.last_mut() {
+            if let Some(existing) = frame.locals.iter_mut().find(|(n, _, _)| n == &var_name) {
+                existing.1 = type_tag;
+                existing.2 = val;
+            } else {
+                frame.locals.push((var_name, type_tag, val));
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn __mayon_dbg_step(line: i64, col: i64) {
+    let should_pause = if let Ok(mut st) = dbg_state().lock() {
+        if !st.enabled {
+            false
+        } else {
+            if let Some(frame) = st.frames.last_mut() {
+                frame.line = line;
+            }
+            st.step_mode || st.breakpoints.contains(&line)
+        }
+    } else {
+        false
+    };
+    if should_pause {
+        dbg_pause_loop(line, col);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn breakpoint() {
+    let cur_line = if let Ok(mut st) = dbg_state().lock() {
+        st.enabled = true;
+        st.step_mode = true;
+        st.frames.last().map(|f| f.line).unwrap_or(1)
+    } else {
+        1
+    };
+    dbg_pause_loop(cur_line, 1);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicI64;
 
     static DROP_COUNT: AtomicI64 = AtomicI64::new(0);
+    static RT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     extern "C" fn count_and_free_list(handle: i64) {
         DROP_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -806,5 +3501,351 @@ mod tests {
     #[test]
     fn test_time_now_ms() {
         assert!(time_now_ms() > 0);
+    }
+
+    #[test]
+    fn test_os_fs_env_path_proc() {
+        let base = std::env::temp_dir().join("mayon_rt_os_pkg_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let c_base = CString::new(base.to_str().unwrap()).unwrap();
+        assert_eq!(fs_mkdir(c_base.as_ptr() as i64), 1);
+        assert_eq!(fs_is_dir(c_base.as_ptr() as i64), 1);
+        assert_eq!(fs_is_file(c_base.as_ptr() as i64), 0);
+
+        let file1 = base.join("a.txt");
+        let file2 = base.join("b.txt");
+        let file3 = base.join("c.txt");
+        let c_f1 = CString::new(file1.to_str().unwrap()).unwrap();
+        let c_f2 = CString::new(file2.to_str().unwrap()).unwrap();
+        let c_f3 = CString::new(file3.to_str().unwrap()).unwrap();
+        let c_hello = CString::new("hello").unwrap();
+        let c_world = CString::new(" world").unwrap();
+
+        assert_eq!(fs_write(c_f1.as_ptr() as i64, c_hello.as_ptr() as i64), 1);
+        assert_eq!(fs_append(c_f1.as_ptr() as i64, c_world.as_ptr() as i64), 1);
+        assert_eq!(fs_is_file(c_f1.as_ptr() as i64), 1);
+        assert_eq!(fs_size(c_f1.as_ptr() as i64), 11);
+
+        assert_eq!(fs_copy(c_f1.as_ptr() as i64, c_f2.as_ptr() as i64), 1);
+        assert_eq!(fs_rename(c_f2.as_ptr() as i64, c_f3.as_ptr() as i64), 1);
+        assert_eq!(fs_exists(c_f3.as_ptr() as i64), 1);
+
+        let list = fs_list_dir(c_base.as_ptr() as i64);
+        assert_eq!(__mayon_list_len(list), 2);
+        __mayon_list_free(list);
+
+        assert_eq!(fs_rmdir(c_base.as_ptr() as i64), 1);
+        assert_eq!(fs_exists(c_base.as_ptr() as i64), 0);
+
+        let k = CString::new("MAYON_TEST_OS_ENV").unwrap();
+        let v = CString::new("42").unwrap();
+        assert_eq!(env_set(k.as_ptr() as i64, v.as_ptr() as i64), 1);
+        assert_eq!(env_has(k.as_ptr() as i64), 1);
+        assert_eq!(env_remove(k.as_ptr() as i64), 1);
+        assert_eq!(env_has(k.as_ptr() as i64), 0);
+
+        let cwd = os_cwd();
+        assert!(__mayon_str_len(cwd) > 0);
+        let name = os_name();
+        assert!(__mayon_str_len(name) > 0);
+        let arch = os_arch();
+        assert!(__mayon_str_len(arch) > 0);
+        assert!(os_pid() > 0);
+
+        let pa = CString::new("dir").unwrap();
+        let pb = CString::new("file.myn").unwrap();
+        let joined = path_join(pa.as_ptr() as i64, pb.as_ptr() as i64);
+        let bn = path_basename(joined);
+        let dn = path_dirname(joined);
+        let ext = path_ext(joined);
+        let exp_bn = CString::new("file.myn").unwrap();
+        let exp_dn = CString::new("dir").unwrap();
+        let exp_ext = CString::new("myn").unwrap();
+        assert_eq!(__mayon_str_eq(bn, exp_bn.as_ptr() as i64), 1);
+        assert_eq!(__mayon_str_eq(dn, exp_dn.as_ptr() as i64), 1);
+        assert_eq!(__mayon_str_eq(ext, exp_ext.as_ptr() as i64), 1);
+
+        time_sleep_ms(1);
+        let cmd = CString::new("echo mayon_proc_ok").unwrap();
+        assert_eq!(proc_run(cmd.as_ptr() as i64), 0);
+        let out = proc_output(cmd.as_ptr() as i64);
+        assert!(__mayon_str_len(out) > 0);
+        __mayon_rt_cleanup();
+    }
+
+    extern "C" fn thread_worker_double(x: i64) -> i64 {
+        x * 2
+    }
+
+    extern "C" fn thread_worker_atomic_inc(atom: i64) -> i64 {
+        for _ in 0..1000 {
+            atomic_add(atom, 1);
+        }
+        thread_id()
+    }
+
+    #[test]
+    fn test_threads_atomics_mutex_channel() {
+        assert!(cpu_count() >= 1);
+        assert!(thread_id() >= 1);
+
+        let f_ptr = thread_worker_double as *const () as usize as i64;
+        let t1 = thread_spawn(f_ptr, 21);
+        assert_ne!(t1, 0);
+        assert_eq!(thread_join(t1), 42);
+
+        let atom = atomic_new(0);
+        let f_inc = thread_worker_atomic_inc as *const () as usize as i64;
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            handles.push(thread_spawn(f_inc, atom));
+        }
+        for h in handles {
+            let tid = thread_join(h);
+            assert!(tid >= 1);
+        }
+        assert_eq!(atomic_load(atom), 4000);
+        assert_eq!(atomic_cas(atom, 4000, 99), 1);
+        assert_eq!(atomic_cas(atom, 4000, 123), 0);
+        assert_eq!(atomic_load(atom), 99);
+        atomic_store(atom, 7);
+        assert_eq!(atomic_load(atom), 7);
+        atomic_free(atom);
+
+        let m = mutex_new();
+        mutex_lock(m);
+        mutex_unlock(m);
+        mutex_free(m);
+
+        let ch = chan_new();
+        assert_eq!(chan_send(ch, 10), 1);
+        assert_eq!(chan_send(ch, 20), 1);
+        assert_eq!(chan_len(ch), 2);
+        assert_eq!(chan_recv(ch), 10);
+        assert_eq!(chan_try_recv(ch), 20);
+        chan_close(ch);
+        assert_eq!(chan_send(ch, 30), 0);
+        chan_free(ch);
+    }
+
+    #[test]
+    fn test_multiprocessing_spawn_and_wait() {
+        let cmd = CString::new("echo mayon_mp_test").unwrap();
+        let h = proc_spawn(cmd.as_ptr() as i64);
+        assert_ne!(h, 0);
+        assert!(proc_pid(h) > 0);
+        let code = proc_wait(h);
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn test_tracked_string_refcounting_and_zero_leak() {
+        let _g = RT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        __mayon_rt_cleanup();
+        assert_eq!(__mayon_rt_tracked_string_count(), 0);
+
+        let a = CString::new("hello ").unwrap();
+        let b = CString::new("world").unwrap();
+        let s = __mayon_str_concat(a.as_ptr() as i64, b.as_ptr() as i64);
+        assert_eq!(__mayon_rt_tracked_string_count(), 1);
+
+        __mayon_str_retain(s);
+        assert_eq!(__mayon_rt_tracked_string_count(), 1);
+
+        // First free decrements refcount from 2 -> 1; string stays live
+        __mayon_str_free(s);
+        assert_eq!(__mayon_rt_tracked_string_count(), 1);
+
+        // Second free drops refcount to 0 and frees the CString
+        __mayon_str_free(s);
+        assert_eq!(__mayon_rt_tracked_string_count(), 0);
+    }
+
+    #[test]
+    fn test_json_parse_stringify_and_mutations() {
+        let obj = json_obj_new();
+        assert_ne!(obj, 0);
+        let k_name = CString::new("name").unwrap();
+        let v_name = CString::new("mayon").unwrap();
+        let k_port = CString::new("port").unwrap();
+        let k_tls = CString::new("tls").unwrap();
+        json_obj_set_str(obj, k_name.as_ptr() as i64, v_name.as_ptr() as i64);
+        json_obj_set_int(obj, k_port.as_ptr() as i64, 8080);
+        json_obj_set_bool(obj, k_tls.as_ptr() as i64, 1);
+
+        let dumped = json_stringify(obj);
+        assert_eq!(json_is_valid(dumped), 1);
+        json_free(obj);
+
+        let parsed = json_parse(dumped);
+        assert_ne!(parsed, 0);
+        assert_eq!(json_has(parsed, k_name.as_ptr() as i64), 1);
+        assert_eq!(json_get_int(parsed, k_port.as_ptr() as i64), 8080);
+        assert_eq!(json_get_bool(parsed, k_tls.as_ptr() as i64), 1);
+        let got_name = json_get_str(parsed, k_name.as_ptr() as i64);
+        assert_eq!(__mayon_str_eq(got_name, v_name.as_ptr() as i64), 1);
+        json_free(parsed);
+        __mayon_str_free(dumped);
+        __mayon_str_free(got_name);
+    }
+
+    #[test]
+    fn test_net_tcp_and_http_loopback() {
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let listener = net_tcp_listen(bind_addr.as_ptr() as i64);
+        assert_ne!(listener, 0);
+        let port = net_tcp_local_port(listener);
+        assert!(port > 0);
+
+        let server_handle = std::thread::spawn(move || {
+            let client = net_tcp_accept(listener);
+            assert_ne!(client, 0);
+            let req = net_tcp_read(client, 4096);
+            assert!(__mayon_str_len(req) > 0);
+            __mayon_str_free(req);
+
+            let ct = CString::new("application/json").unwrap();
+            let body = CString::new("{\"status\":\"ok\",\"code\":200}").unwrap();
+            let written = http_respond(client, 200, ct.as_ptr() as i64, body.as_ptr() as i64);
+            assert!(written > 0);
+            net_tcp_close(client);
+            net_tcp_listener_close(listener);
+        });
+
+        let url = CString::new(format!("http://127.0.0.1:{}/health", port)).unwrap();
+        let body = http_get(url.as_ptr() as i64);
+        let parsed = json_parse(body);
+        assert_ne!(parsed, 0);
+        let k_code = CString::new("code").unwrap();
+        assert_eq!(json_get_int(parsed, k_code.as_ptr() as i64), 200);
+        json_free(parsed);
+        __mayon_str_free(body);
+        server_handle.join().unwrap();
+    }
+
+    #[test]
+    fn test_io_streaming_file_and_fs_recursive() {
+        let dir = std::env::temp_dir().join(format!("mayon_io_test_{}", std::process::id()));
+        let nested = dir.join("sub").join("deep");
+        let nested_c = CString::new(nested.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(fs_mkdir_all(nested_c.as_ptr() as i64), 1);
+
+        let file_path = nested.join("lines.txt");
+        let fp_c = CString::new(file_path.to_string_lossy().as_ref()).unwrap();
+        let mode_w = CString::new("w").unwrap();
+        let fw = io_open(fp_c.as_ptr() as i64, mode_w.as_ptr() as i64);
+        assert_ne!(fw, 0);
+
+        let payload = CString::new("alpha\nbeta\ngamma\n").unwrap();
+        assert_eq!(io_write(fw, payload.as_ptr() as i64), 17);
+        assert_eq!(io_flush(fw), 1);
+        assert_eq!(io_tell(fw), 17);
+        io_close(fw);
+
+        let mode_r = CString::new("r").unwrap();
+        let fr = io_open(fp_c.as_ptr() as i64, mode_r.as_ptr() as i64);
+        assert_ne!(fr, 0);
+        let l1 = io_readline(fr);
+        let exp1 = CString::new("alpha").unwrap();
+        assert_eq!(__mayon_str_eq(l1, exp1.as_ptr() as i64), 1);
+        __mayon_str_free(l1);
+
+        assert_eq!(io_seek(fr, 0), 0);
+        let lines = io_readlines(fr);
+        assert_eq!(__mayon_list_len(lines), 3);
+        __mayon_list_free(lines);
+        io_close(fr);
+
+        let all_lines = fs_read_lines(fp_c.as_ptr() as i64);
+        assert_eq!(__mayon_list_len(all_lines), 3);
+        __mayon_list_free(all_lines);
+
+        let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        assert_eq!(fs_remove_all(dir_c.as_ptr() as i64), 1);
+    }
+
+    #[test]
+    fn test_os_time_and_tempfile() {
+        let _g = RT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(os_argc() >= 1);
+        let args = os_args();
+        assert!(__mayon_list_len(args) >= 1);
+        __mayon_list_free(args);
+
+        let fmt = CString::new("%Y-%m-%d %H:%M:%S").unwrap();
+        let epoch = time_format_utc(0, fmt.as_ptr() as i64);
+        let exp = CString::new("1970-01-01 00:00:00").unwrap();
+        assert_eq!(__mayon_str_eq(epoch, exp.as_ptr() as i64), 1);
+        __mayon_str_free(epoch);
+
+        let iso = time_utc_iso();
+        assert_eq!(__mayon_str_len(iso), 20);
+        __mayon_str_free(iso);
+        assert!(time_perf_counter() >= 0.0);
+
+        let pre = CString::new("mayon_p2_").unwrap();
+        let suf = CString::new(".txt").unwrap();
+        let content = CString::new("temp-ok").unwrap();
+        let tf = tempfile_write_temp(
+            pre.as_ptr() as i64,
+            suf.as_ptr() as i64,
+            content.as_ptr() as i64,
+        );
+        assert!(__mayon_str_len(tf) > 0);
+        assert_eq!(path_is_abs(tf), 1);
+        assert_eq!(tempfile_cleanup(tf), 1);
+        __mayon_str_free(tf);
+
+        let td = tempfile_mkdtemp(pre.as_ptr() as i64);
+        assert!(__mayon_str_len(td) > 0);
+        assert_eq!(tempfile_cleanup(td), 1);
+        __mayon_str_free(td);
+    }
+
+    #[test]
+    fn test_net_udp_dns_and_http_post() {
+        let _g = RT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = CString::new("localhost").unwrap();
+        let ip = net_dns_lookup(host.as_ptr() as i64);
+        assert!(__mayon_str_len(ip) > 0);
+        __mayon_str_free(ip);
+
+        let bind_addr = CString::new("127.0.0.1:0").unwrap();
+        let rx = net_udp_bind(bind_addr.as_ptr() as i64);
+        let tx = net_udp_bind(bind_addr.as_ptr() as i64);
+        assert_ne!(rx, 0);
+        assert_ne!(tx, 0);
+        let rx_port = net_udp_local_port(rx);
+        let dest = CString::new(format!("127.0.0.1:{}", rx_port)).unwrap();
+        let msg = CString::new("ping-udp").unwrap();
+        assert_eq!(net_udp_send_to(tx, dest.as_ptr() as i64, msg.as_ptr() as i64), 8);
+        let got = net_udp_recv_from(rx, 1024);
+        assert_eq!(__mayon_str_eq(got, msg.as_ptr() as i64), 1);
+        __mayon_str_free(got);
+        net_udp_close(rx);
+        net_udp_close(tx);
+
+        let listener = net_tcp_listen(bind_addr.as_ptr() as i64);
+        let http_port = net_tcp_local_port(listener);
+        let srv = std::thread::spawn(move || {
+            let client = net_tcp_accept(listener);
+            assert_eq!(net_tcp_set_timeout_ms(client, 5000), 1);
+            let req = net_tcp_read(client, 4096);
+            assert!(__mayon_str_len(req) > 0);
+            __mayon_str_free(req);
+            let ct = CString::new("text/plain").unwrap();
+            let resp = CString::new("posted-ok").unwrap();
+            http_respond(client, 200, ct.as_ptr() as i64, resp.as_ptr() as i64);
+            net_tcp_close(client);
+            net_tcp_listener_close(listener);
+        });
+        let url = CString::new(format!("http://127.0.0.1:{}/items", http_port)).unwrap();
+        let ct = CString::new("application/json").unwrap();
+        let body = CString::new("{\"x\":1}").unwrap();
+        let res = http_post(url.as_ptr() as i64, ct.as_ptr() as i64, body.as_ptr() as i64);
+        let exp = CString::new("posted-ok").unwrap();
+        assert_eq!(__mayon_str_eq(res, exp.as_ptr() as i64), 1);
+        __mayon_str_free(res);
+        srv.join().unwrap();
     }
 }

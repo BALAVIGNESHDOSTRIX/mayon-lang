@@ -1,0 +1,15 @@
+# Bounds-check-eliminated List[int] accumulation (500,000 elements) in Mayon
+
+def sum_list(n: int) -> int:
+    let nums: List[int] = []
+    for i in 0..n:
+        nums.push(i % 97)
+    let mut total = 0
+    for i in 0..nums.len():
+        total += nums[i]
+    return total
+
+def main() -> int:
+    let res = sum_list(500000)
+    print_int(res)
+    return 0

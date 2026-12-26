@@ -107,14 +107,16 @@ impl<'a> Parser<'a> {
                 false
             };
             match self.peek_kind() {
+                TokenKind::Const => items.push(Item::Const(self.parse_const_def(exported)?)),
                 TokenKind::Def => items.push(Item::Function(self.parse_fn_def(exported)?)),
                 TokenKind::Struct => items.push(Item::Struct(self.parse_struct_def()?)),
+                TokenKind::Enum => items.push(Item::Enum(self.parse_enum_def()?)),
                 TokenKind::Impl if !exported => items.push(self.parse_impl_block()?),
                 TokenKind::Extern if !exported => items.push(self.parse_extern_fn()?),
                 other => {
                     return Err(ParseError {
                         message: format!(
-                            "expected top-level `def`, `struct`, `impl`, or `extern`, found {:?}",
+                            "expected top-level `const`, `def`, `struct`, `enum`, `impl`, or `extern`, found {:?}",
                             other
                         ),
                         span: self.peek().span,
@@ -272,6 +274,75 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_const_def(&mut self, exported: bool) -> Result<ConstDef, ParseError> {
+        let start = self.expect(&TokenKind::Const, "expected `const`")?;
+        let (name, _) = self.expect_ident("expected constant name")?;
+        let ty = if matches!(self.peek_kind(), TokenKind::Colon) {
+            self.advance();
+            Some(self.parse_type_expr()?)
+        } else {
+            None
+        };
+        self.expect(&TokenKind::Eq, "expected `=` in constant definition")?;
+        let value = self.parse_expr(0)?;
+        self.expect_stmt_end()?;
+        Ok(ConstDef {
+            exported,
+            name,
+            ty,
+            value,
+            span: start,
+        })
+    }
+
+    fn parse_enum_def(&mut self) -> Result<EnumDef, ParseError> {
+        let start = self.expect(&TokenKind::Enum, "expected `enum`")?;
+        let (name, _) = self.expect_ident("expected enum name")?;
+        self.expect(&TokenKind::Colon, "expected `:` before enum variants")?;
+        self.expect(&TokenKind::Newline, "expected newline after `:`")?;
+        self.expect(&TokenKind::Indent, "expected indented enum body")?;
+
+        let mut variants = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                break;
+            }
+            let (vname, vspan) = self.expect_ident("expected enum variant name")?;
+            let mut fields = Vec::new();
+            if matches!(self.peek_kind(), TokenKind::LParen) {
+                self.advance();
+                if !matches!(self.peek_kind(), TokenKind::RParen) {
+                    loop {
+                        fields.push(self.parse_type_expr()?);
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.advance();
+                            if matches!(self.peek_kind(), TokenKind::RParen) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RParen, "expected `)` after variant fields")?;
+            }
+            self.expect_stmt_end()?;
+            variants.push(EnumVariantDef {
+                name: vname,
+                fields,
+                span: vspan,
+            });
+        }
+        self.expect(&TokenKind::Dedent, "expected dedent after enum body")?;
+
+        Ok(EnumDef {
+            name,
+            variants,
+            span: start,
+        })
+    }
+
     fn parse_impl_block(&mut self) -> Result<Item, ParseError> {
         let start = self.expect(&TokenKind::Impl, "expected `impl`")?;
         let (target, _) = self.expect_ident("expected struct name after `impl`")?;
@@ -358,7 +429,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ParseError> {
-        let (name, span) = self.expect_ident("expected type name")?;
+        let (name, span) = if matches!(self.peek_kind(), TokenKind::None) {
+            let s = self.advance().span;
+            ("None".to_string(), s)
+        } else {
+            self.expect_ident("expected type name")?
+        };
         let mut args = Vec::new();
         if matches!(self.peek_kind(), TokenKind::LBracket) {
             self.advance();
@@ -400,6 +476,7 @@ impl<'a> Parser<'a> {
             TokenKind::If => self.parse_if(),
             TokenKind::While => self.parse_while(),
             TokenKind::For => self.parse_for_range(),
+            TokenKind::Match => self.parse_match_stmt(),
             TokenKind::Break => {
                 self.advance();
                 self.expect_stmt_end()?;
@@ -505,6 +582,124 @@ impl<'a> Parser<'a> {
             value,
             span,
         })
+    }
+
+    fn parse_match_stmt(&mut self) -> Result<Stmt, ParseError> {
+        let span = self.expect(&TokenKind::Match, "expected `match`")?;
+        let scrutinee = self.parse_expr(0)?;
+        self.expect(&TokenKind::Colon, "expected `:` after match expression")?;
+        self.expect(&TokenKind::Newline, "expected newline after `:`")?;
+        self.expect(&TokenKind::Indent, "expected indented match arms")?;
+
+        let mut arms = Vec::new();
+        while !matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
+                break;
+            }
+            let arm_span = self.expect(&TokenKind::Case, "expected `case` in match block")?;
+            let pattern = self.parse_pattern()?;
+            self.expect(&TokenKind::Colon, "expected `:` after case pattern")?;
+            let body = self.parse_block()?;
+            arms.push(MatchArm {
+                pattern,
+                body,
+                span: arm_span,
+            });
+        }
+        self.expect(&TokenKind::Dedent, "expected dedent at end of match block")?;
+
+        Ok(Stmt::Match {
+            scrutinee,
+            arms,
+            span,
+        })
+    }
+
+    fn parse_pattern(&mut self) -> Result<Pattern, ParseError> {
+        let tok = self.peek().clone();
+        match tok.kind {
+            TokenKind::None => {
+                self.advance();
+                Ok(Pattern::Variant {
+                    enum_name: None,
+                    variant: "None".to_string(),
+                    bindings: Vec::new(),
+                    span: tok.span,
+                })
+            }
+            TokenKind::True => {
+                self.advance();
+                Ok(Pattern::Bool(true, tok.span))
+            }
+            TokenKind::False => {
+                self.advance();
+                Ok(Pattern::Bool(false, tok.span))
+            }
+            TokenKind::IntLit(v) => {
+                self.advance();
+                Ok(Pattern::Int(v, tok.span))
+            }
+            TokenKind::Minus => {
+                self.advance();
+                let next = self.peek().clone();
+                if let TokenKind::IntLit(v) = next.kind {
+                    self.advance();
+                    Ok(Pattern::Int(-v, tok.span))
+                } else {
+                    Err(ParseError {
+                        message: format!("expected integer literal after `-` in pattern, found {:?}", next.kind),
+                        span: next.span,
+                    })
+                }
+            }
+            TokenKind::StrLit(s) => {
+                self.advance();
+                Ok(Pattern::Str(s, tok.span))
+            }
+            TokenKind::Ident(name) => {
+                self.advance();
+                if name == "_" {
+                    return Ok(Pattern::Wildcard(tok.span));
+                }
+                let (enum_name, variant) = if matches!(self.peek_kind(), TokenKind::Dot) {
+                    self.advance();
+                    let (vname, _) = self.expect_ident("expected variant name after `.`")?;
+                    (Some(name), vname)
+                } else {
+                    (None, name)
+                };
+                let mut bindings = Vec::new();
+                if matches!(self.peek_kind(), TokenKind::LParen) {
+                    self.advance();
+                    if !matches!(self.peek_kind(), TokenKind::RParen) {
+                        loop {
+                            let (bname, _) = self.expect_ident("expected binding name or `_`")?;
+                            bindings.push(bname);
+                            if matches!(self.peek_kind(), TokenKind::Comma) {
+                                self.advance();
+                                if matches!(self.peek_kind(), TokenKind::RParen) {
+                                    break;
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(&TokenKind::RParen, "expected `)` after variant bindings")?;
+                }
+                Ok(Pattern::Variant {
+                    enum_name,
+                    variant,
+                    bindings,
+                    span: tok.span,
+                })
+            }
+            other => Err(ParseError {
+                message: format!("unexpected token in pattern: {:?}", other),
+                span: tok.span,
+            }),
+        }
     }
 
     fn parse_return(&mut self) -> Result<Stmt, ParseError> {
@@ -662,6 +857,13 @@ impl<'a> Parser<'a> {
                         };
                     }
                 }
+                TokenKind::Question => {
+                    let span = self.advance().span;
+                    expr = Expr::Try {
+                        expr: Box::new(expr),
+                        span,
+                    };
+                }
                 _ => break,
             }
         }
@@ -690,6 +892,10 @@ impl<'a> Parser<'a> {
             TokenKind::StrLit(s) => {
                 self.advance();
                 Ok(Expr::Str(s, tok.span))
+            }
+            TokenKind::None => {
+                self.advance();
+                Ok(Expr::NoneLit(tok.span))
             }
             TokenKind::LBracket => {
                 self.advance();
@@ -777,6 +983,36 @@ pub fn format_program(prog: &Program) -> String {
         match item {
             Item::Import { module, .. } => {
                 out.push_str(&format!("import {}\n", module));
+            }
+            Item::Const(c) => {
+                if c.exported {
+                    out.push_str("export ");
+                }
+                out.push_str(&format!("const {}", c.name));
+                if let Some(ty) = &c.ty {
+                    out.push_str(": ");
+                    fmt_type(ty, &mut out);
+                }
+                out.push_str(" = ");
+                fmt_expr(&c.value, &mut out);
+                out.push('\n');
+            }
+            Item::Enum(e) => {
+                out.push_str(&format!("enum {}:\n", e.name));
+                for v in &e.variants {
+                    out.push_str(&format!("    {}", v.name));
+                    if !v.fields.is_empty() {
+                        out.push('(');
+                        for (i, fty) in v.fields.iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            fmt_type(fty, &mut out);
+                        }
+                        out.push(')');
+                    }
+                    out.push('\n');
+                }
             }
             Item::ExternFn {
                 name,
@@ -1041,6 +1277,23 @@ fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
                 fmt_stmt(s, depth + 1, out);
             }
         }
+        Stmt::Match {
+            scrutinee, arms, ..
+        } => {
+            fmt_indent(depth, out);
+            out.push_str("match ");
+            fmt_expr(scrutinee, out);
+            out.push_str(":\n");
+            for arm in arms {
+                fmt_indent(depth + 1, out);
+                out.push_str("case ");
+                fmt_pattern(&arm.pattern, out);
+                out.push_str(":\n");
+                for s in &arm.body {
+                    fmt_stmt(s, depth + 2, out);
+                }
+            }
+        }
         Stmt::ExprStmt { expr, .. } => {
             fmt_indent(depth, out);
             fmt_expr(expr, out);
@@ -1055,6 +1308,7 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
         Expr::Float(v, _) => out.push_str(&v.to_string()),
         Expr::Bool(v, _) => out.push_str(if *v { "true" } else { "false" }),
         Expr::Str(s, _) => out.push_str(&format!("{:?}", s)),
+        Expr::NoneLit(_) => out.push_str("None"),
         Expr::Var(v, _) => out.push_str(v),
         Expr::ListLit(elems, _) => {
             out.push('[');
@@ -1128,6 +1382,36 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
                 fmt_expr(a, out);
             }
             out.push(')');
+        }
+        Expr::Try { expr, .. } => {
+            fmt_expr(expr, out);
+            out.push('?');
+        }
+    }
+}
+
+fn fmt_pattern(pat: &Pattern, out: &mut String) {
+    match pat {
+        Pattern::Wildcard(_) => out.push('_'),
+        Pattern::Int(v, _) => out.push_str(&v.to_string()),
+        Pattern::Bool(b, _) => out.push_str(if *b { "true" } else { "false" }),
+        Pattern::Str(s, _) => out.push_str(&format!("{:?}", s)),
+        Pattern::Variant {
+            enum_name,
+            variant,
+            bindings,
+            ..
+        } => {
+            if let Some(en) = enum_name {
+                out.push_str(en);
+                out.push('.');
+            }
+            out.push_str(variant);
+            if !bindings.is_empty() {
+                out.push('(');
+                out.push_str(&bindings.join(", "));
+                out.push(')');
+            }
         }
     }
 }
