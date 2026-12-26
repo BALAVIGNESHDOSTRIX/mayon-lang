@@ -5,7 +5,7 @@ Push-Location $repoRoot
 
 try {
     Write-Host "=== 1. Building Mayon Compiler (release) ==="
-    cargo build --release -p mayon-driver
+    cargo build --release -p mayon-driver -p mayon-rt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $stageDir = Join-Path $repoRoot "target\msi_stage"
@@ -17,6 +17,13 @@ try {
         exit 1
     }
     Copy-Item -Force $exeSrc (Join-Path $stageDir "mayon.exe")
+
+    $libSrc = Join-Path $repoRoot "target\release\mayon_rt.lib"
+    if (-not (Test-Path $libSrc)) {
+        Write-Error "Missing $libSrc"
+        exit 1
+    }
+    Copy-Item -Force $libSrc (Join-Path $stageDir "mayon_rt.lib")
 
     $rlibCandidates = @()
     $depsDir = Join-Path $repoRoot "target\release\deps"
@@ -79,7 +86,7 @@ try {
 
     $wxsPath = Join-Path $PSScriptRoot "mayon.wxs"
     $wixobjPath = Join-Path $stageDir "mayon.wixobj"
-    $msiOut = Join-Path $repoRoot "target\mayon-0.1.0-x64.msi"
+    $msiOut = Join-Path $repoRoot "target\mayon-0.2.0-x64.msi"
 
     & $candle -arch x64 "-dStageDir=$stageDir" "-dLicenseRtf=$licenseRtf" -out $wixobjPath $wxsPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

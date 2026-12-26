@@ -1,37 +1,56 @@
-$ErrorActionPreference = "Stop"
+param(
+    [switch]$FromSource,
+    [string]$Version = "v0.2.0"
+)
 
-Write-Host "=== Building Mayon Compiler (release) ==="
-cargo build --release -p mayon-driver
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+$ErrorActionPreference = "Stop"
 
 $installDir = Join-Path $env:USERPROFILE ".mayon\bin"
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 
-$exeSrc = Join-Path $PSScriptRoot "target\release\mayon.exe"
-if (-not (Test-Path $exeSrc)) {
-    Write-Error "Could not find built binary at $exeSrc"
-    exit 1
-}
-Copy-Item -Force $exeSrc (Join-Path $installDir "mayon.exe")
+$cargoToml = if ($PSScriptRoot) { Join-Path $PSScriptRoot "Cargo.toml" } else { "" }
+$buildLocal = $FromSource -or ($cargoToml -and (Test-Path $cargoToml))
 
-# Locate libmayon_rt*.rlib so `mayon build` works globally from any folder
-$rlibCandidates = @()
-$depsDir = Join-Path $PSScriptRoot "target\release\deps"
-if (Test-Path $depsDir) {
-    $rlibCandidates += Get-ChildItem -Path $depsDir -Filter "libmayon_rt*.rlib" -File
-}
-$buildDir = Join-Path $PSScriptRoot "target\release\build\mayon-rt"
-if (Test-Path $buildDir) {
-    $rlibCandidates += Get-ChildItem -Path $buildDir -Filter "libmayon_rt*.rlib" -Recurse -File
-}
+if ($buildLocal) {
+    Write-Host "=== Building Mayon Compiler from source (release) ==="
+    cargo build --release -p mayon-driver -p mayon-rt
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-if ($rlibCandidates.Count -eq 0) {
-    Write-Error "Could not locate libmayon_rt*.rlib in target\release"
-    exit 1
-}
+    $exeSrc = Join-Path $PSScriptRoot "target\release\mayon.exe"
+    if (-not (Test-Path $exeSrc)) {
+        Write-Error "Could not find built binary at $exeSrc"
+        exit 1
+    }
+    Copy-Item -Force $exeSrc (Join-Path $installDir "mayon.exe")
 
-$latestRlib = $rlibCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-Copy-Item -Force $latestRlib.FullName (Join-Path $installDir "libmayon_rt.rlib")
+    $libSrc = Join-Path $PSScriptRoot "target\release\mayon_rt.lib"
+    if (Test-Path $libSrc) {
+        Copy-Item -Force $libSrc (Join-Path $installDir "mayon_rt.lib")
+    }
+
+    $rlibCandidates = @()
+    $depsDir = Join-Path $PSScriptRoot "target\release\deps"
+    if (Test-Path $depsDir) {
+        $rlibCandidates += Get-ChildItem -Path $depsDir -Filter "libmayon_rt*.rlib" -File
+    }
+    $buildDir = Join-Path $PSScriptRoot "target\release\build\mayon-rt"
+    if (Test-Path $buildDir) {
+        $rlibCandidates += Get-ChildItem -Path $buildDir -Filter "libmayon_rt*.rlib" -Recurse -File
+    }
+    if ($rlibCandidates.Count -gt 0) {
+        $latestRlib = $rlibCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+        Copy-Item -Force $latestRlib.FullName (Join-Path $installDir "libmayon_rt.rlib")
+    }
+} else {
+    $baseUrl = "https://github.com/BALAVIGNESHDOSTRIX/mayon-lang/releases/download/$Version"
+    Write-Host "=== Downloading standalone Mayon $Version (no Rust required) ==="
+    Invoke-WebRequest -Uri "$baseUrl/mayon-windows-x86_64.exe" -OutFile (Join-Path $installDir "mayon.exe")
+    try {
+        Invoke-WebRequest -Uri "$baseUrl/mayon_rt.lib" -OutFile (Join-Path $installDir "mayon_rt.lib")
+    } catch {
+        Write-Warning "mayon_rt.lib not found in release assets; JIT/REPL/LSP/debug work without it, and AOT `mayon build` will use rustc fallback if installed."
+    }
+}
 
 # Add $installDir to persistent User PATH if missing
 $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -54,7 +73,9 @@ if (($env:Path -split ";") -notcontains $installDir) {
 
 Write-Host "`n=== Mayon installed globally ==="
 Write-Host "Binary:  $installDir\mayon.exe"
-Write-Host "Runtime: $installDir\libmayon_rt.rlib"
+if (Test-Path (Join-Path $installDir "mayon_rt.lib")) {
+    Write-Host "Staticlib: $installDir\mayon_rt.lib (direct AOT linking enabled)"
+}
 Write-Host "`nOpen a new cmd or PowerShell window and run:"
 Write-Host "  mayon --help"
 Write-Host "  mayon helloworld.myn"

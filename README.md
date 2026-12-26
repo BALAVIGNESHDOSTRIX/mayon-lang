@@ -2,12 +2,12 @@
   <img src="docs/assets/mayon-logo.svg" alt="Mayon Logo" width="128" height="128" />
 </p>
 
-# Mayon (`v0.1.0-preview`)
+# Mayon (`v0.2.0`)
 
 **Invented & Developed by:** **BALAVIGNESH M**  
-**Status:** Developer Preview (`v0.1.0-preview`)
+**Status:** Initial Production Release (`v0.2.0`)
 
-**Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **near-Rust native execution speed and zero-GC memory safety**, **fast Cranelift compilation**, **built-in multithreading & multiprocessing**, **compile-time & runtime contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), and a **Python-to-Mayon transpiler** (`mayon migrate`).
+**Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **near-Rust native execution speed and zero-GC memory safety**, **fast Cranelift compilation**, **built-in multithreading & multiprocessing**, **compile-time & runtime contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), **Python-like standard library modules** (`io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`), an interactive **source-level debugger (`mayon debug`)**, a **built-in LSP (`mayon lsp`)**, and a **Python-to-Mayon transpiler** (`mayon migrate`).
 
 Supports **Windows, macOS, and Linux** builds.
 
@@ -16,17 +16,23 @@ Supports **Windows, macOS, and Linux** builds.
 ## Quick Start
 
 ```powershell
-# Run all workspace tests (77 tests)
+# Run all workspace tests (94 tests)
 cargo test --workspace
 
 # Run an example via Cranelift JIT
-cargo run -p mayon-driver -- run examples/fib.myn
+cargo run -p mayon-driver -- run examples/12_stdlib_and_debugger.myn
 
 # Run with release optimization & bounds-check elimination
 cargo run --release -p mayon-driver -- run --release examples/list_sum.myn
 
-# Build a standalone native executable (AOT)
+# Build a standalone native executable (AOT, direct system linker or rustc fallback)
 cargo run --release -p mayon-driver -- build benchmarks/bench_parallel.myn target/bench_parallel.exe
+
+# Launch the interactive source-level debugger (mdb)
+cargo run -p mayon-driver -- debug examples/12_stdlib_and_debugger.myn
+
+# Start the built-in stdio Language Server (LSP)
+cargo run -p mayon-driver -- lsp
 
 # Build an opaque cross-team package (.myni interface + .mylib binary)
 cargo run -p mayon-driver -- build-lib examples/payments.myn target/pkg
@@ -37,6 +43,15 @@ cargo run -p mayon-driver -- check examples/checkout.myn examples/list_sum.myn
 # Transpile an existing Python script to Mayon
 cargo run -p mayon-driver -- migrate benchmarks/bench_orders.py target/migrated_orders.myn
 ```
+
+---
+
+## What's New in `v0.2.0`
+
+- **Language Core:** Top-level `const` (compile-time folded), tagged `enum` (unit & payload variants), exhaustive `match` / `case` pattern matching, and `Option[T]` / `Result[T, E]` with `?` propagation.
+- **Runtime Hardening:** Refcounted per-scope `str` reclamation (zero leaks in long-running loops/servers), exact `line:col` runtime trap diagnostics, and crash-isolated recoverable REPL sessions.
+- **Toolchain & DX:** Direct system-linker AOT (`cc`/`clang`/`gcc` + `mayon_rt` staticlib without requiring `rustc`), built-in `mayon lsp` (JSON-RPC 2.0 diagnostics, hover, document symbols), and interactive `(mdb)` debugger (`mayon debug`, `breakpoint()`, `pdb.set_trace()`).
+- **Python-Like Stdlib (`import io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`):** Streaming file handles (`io.open`, `readline`, `readlines`, `seek`, `tell`), recursive directory ops (`os.makedirs`, `os.rmtree`, `os.args`), monotonic/UTC clocks (`time.perf_counter`, `utc_iso`, `format_utc`), tempfiles (`tempfile.mkstemp`, `mkdtemp`, `write_temp`), zero-dependency JSON, and TCP/UDP/DNS/HTTP (`GET` & `POST`).
 
 ---
 
@@ -62,16 +77,16 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | Crate | Responsibility |
 | :--- | :--- |
 | `mayon-lexer` | Pythonic `INDENT`/`DEDENT` tokenizer with source spans |
-| `mayon-parser` | Recursive-descent + Pratt AST parser (`export`, `own`/`ref`/`mut ref`, `requires`/`ensures`, generics, `impl`) |
+| `mayon-parser` | Recursive-descent + Pratt AST parser (`const`, `enum`, `match`/`case`, `?`, `export`, `own`/`ref`/`mut ref`, `requires`/`ensures`, generics, `impl`) |
 | `mayon-hir` | High-level IR desugaring (`for ..`, `elif`, `+=`/`-=`, `impl` method mangling) |
-| `mayon-typeck` | Static type checker, generic monomorphization, duplicate-definition checks, `.myni` interface loader, and `FuncAddr` validation for `thread_spawn` |
+| `mayon-typeck` | Static type checker, `const` folding, exhaustive `match`, `Option`/`Result`/`?`, stdlib module resolution, generic monomorphization, `.myni` interface loader |
 | `mayon-mir` | CFG-based mid-level IR with explicit `Drop` insertion and fixed-point forward dataflow move/borrow analysis |
 | `mayon-borrowck` | Ownership/borrow checker (`Strict` & `Ergonomic` auto-`Rc` modes) |
 | `mayon-verify` | Contract verifier, checked constant folding, content-addressed `ProofCache`, and loop bounds-check elimination |
-| `mayon-codegen-cranelift` | Cranelift JIT & AOT (`.obj`/`.o`/`.mylib`) backend with inline `#[repr(C)]` `List` access, loop-invariant `(data_ptr, len)` hoisting, and 2-level IR leaf-function inlining |
-| `mayon-rt` | Thread-safe C-ABI runtime (`SyncCell<T>` containers, overwrite drops, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, async `proc_spawn`/`wait`/`try_wait`/`kill`, FS/env/path/time) |
+| `mayon-codegen-cranelift` | Cranelift JIT (including `jit_run_debug`) & AOT (`.obj`/`.o`/`.mylib` + C-ABI `main`) backend with inline `#[repr(C)]` `List` access, loop-invariant hoisting, and IR inlining |
+| `mayon-rt` | Thread-safe C-ABI runtime (refcounted `str`/`List`/`Dict`/`Struct`/`Enum`, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, async `proc_spawn`, streaming `io`, `os`, `time`, `tempfile`, `json`, TCP/UDP/DNS/HTTP, `(mdb)` debugger) |
 | `mayon-migrate` | Python-to-Mayon transpiler + `migration-report.md` generator |
-| `mayon-driver` | `mayon` CLI (`repl`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `migrate`, `fmt`) |
+| `mayon-driver` | `mayon` CLI (`repl`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `migrate`, `fmt`) |
 
 ---
 
@@ -81,26 +96,23 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 - **Synchronization:** `mutex_new`/`lock`/`unlock`/`free`, `atomic_new`/`load`/`store`/`add`/`cas`/`free`, `chan_new`/`send`/`recv`/`try_recv`/`len`/`close`/`free`
 - **Multiprocessing:** `proc_spawn(cmd)`, `proc_pid(handle)`, `proc_wait(handle)`, `proc_try_wait(handle)`, `proc_kill(handle)`, `proc_run(cmd)`, `proc_output(cmd)`
 
-See [docs/07-runtime-stdlib-interop.md](file:///x:/BalaDev/pycompiler/docs/07-runtime-stdlib-interop.md) for the complete C-ABI specification and production worker-pool examples.
+See [docs/07-runtime-stdlib-interop.md](docs/07-runtime-stdlib-interop.md) for the complete C-ABI specification and worker-pool examples.
 
 ---
 
-## Known Preview Limitations (`v0.1.0-preview`)
+## Upcoming (`v0.3.0+`)
 
-This release is a **Developer Preview**, not yet recommended for mission-critical production services:
-- Runtime traps (division by zero, contract failures, OOB/null handles) currently terminate the process via `std::process::exit` rather than recoverable unwinding/exceptions.
-- No structured `Result`/`Option`/`try`/`except` syntax yet; stdlib errors are exposed via thread-local `last_error()`.
-- Bounds-check elimination does not yet track list aliasing under `Ergonomic` borrow mode, and `ProofCache` is in-memory per invocation.
-- `mayon build` currently invokes `rustc` as the linker; `mayon fmt` strips comments; `mayon migrate` uses line heuristics rather than a full Python AST parser.
-- LLVM `--release` backend (for auto-SIMD on workloads like `matmul`), networking (`std.net`), async/await runtime, and LSP/DWARF debugging are planned in [docs/09-roadmap.md](file:///x:/BalaDev/pycompiler/docs/09-roadmap.md).
+- `interface` definitions & `impl Interface for Struct` blocks, compiler-checked `@decorators`, and comment-preserving `mayon fmt`.
+- Alias-aware bounds-check elimination under `Ergonomic` mode and persistent on-disk `ProofCache`.
+- LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), `async`/`await`, TLS/HTTPS, and DWARF/PDB native debug info — see [docs/09-roadmap.md](docs/09-roadmap.md).
 
 ---
 
 ## Documentation & Examples
 
-- **Full Language Design:** [docs/README.md](file:///x:/BalaDev/pycompiler/docs/README.md)
-- **Benchmarks (CPython & Rust `-C opt-level=3`):** [benchmarks/README.md](file:///x:/BalaDev/pycompiler/benchmarks/README.md)
-- **Runnable Examples:** [examples/README.md](file:///x:/BalaDev/pycompiler/examples/README.md)
+- **Full Language Design:** [docs/README.md](docs/README.md)
+- **Benchmarks (CPython & Rust `-C opt-level=3`):** [benchmarks/README.md](benchmarks/README.md)
+- **Runnable Examples:** [examples/README.md](examples/README.md)
 
 ---
 
@@ -108,7 +120,7 @@ This release is a **Developer Preview**, not yet recommended for mission-critica
 
 Created and maintained by **BALAVIGNESH M**.
 
-Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](file:///x:/BalaDev/pycompiler/LICENSE).
+Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](LICENSE).
 
 - **Free:** Non-production, personal/educational use, and commercial production use for organizations under **\$1,000,000 USD** annual gross revenue (excluding competing hosted compiler/registry services).
 - **Commercial Enterprise Licenses:** Contact `balavignesh@infidos.com` or `crystelpheonix@gmail.com`.
