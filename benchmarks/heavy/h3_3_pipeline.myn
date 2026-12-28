@@ -1,0 +1,37 @@
+# H3-3: Multi-Threaded MPMC Channel Pipeline (4 producers + 4 consumers, 1,000,000 msgs)
+
+const MSGS_PER_THREAD = 250000
+
+def producer(ch: int) -> int:
+    for i in 1..(MSGS_PER_THREAD + 1):
+        chan_send(ch, i)
+    return MSGS_PER_THREAD
+
+def consumer(ch: int) -> int:
+    let mut acc = 0
+    for _ in 0..MSGS_PER_THREAD:
+        let v = chan_recv(ch)
+        acc += (v * 3 + 7) % 1000003
+    return acc
+
+def main() -> int:
+    let ch = chan_new()
+    let p0 = thread_spawn(producer, ch)
+    let p1 = thread_spawn(producer, ch)
+    let p2 = thread_spawn(producer, ch)
+    let p3 = thread_spawn(producer, ch)
+
+    let c0 = thread_spawn(consumer, ch)
+    let c1 = thread_spawn(consumer, ch)
+    let c2 = thread_spawn(consumer, ch)
+    let c3 = thread_spawn(consumer, ch)
+
+    thread_join(p0)
+    thread_join(p1)
+    thread_join(p2)
+    thread_join(p3)
+
+    let total = thread_join(c0) + thread_join(c1) + thread_join(c2) + thread_join(c3)
+    chan_free(ch)
+    print_int(total)
+    return 0

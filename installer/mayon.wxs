@@ -27,6 +27,7 @@
     <DirectoryRef Id="BINFOLDER">
       <Component Id="MayonBinaries" Guid="B8C4D5E6-1234-4F90-8A7B-6C5D4E3F2A10" Win64="yes">
         <File Id="MayonExe" Source="$(var.StageDir)\mayon.exe" KeyPath="yes" />
+        <File Id="MvmExe" Source="$(var.StageDir)\mvm.exe" />
         <File Id="MayonRtLib" Source="$(var.StageDir)\mayon_rt.lib" />
         <File Id="MayonRtRlib" Source="$(var.StageDir)\libmayon_rt.rlib" />
         <Environment Id="MayonPath"

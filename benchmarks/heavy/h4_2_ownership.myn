@@ -1,0 +1,34 @@
+# H4-2: 50 MB Ownership Transfer & Zero-Copy Borrowing Benchmark
+
+def stage_scale(buf: mut ref List[int], n: int) -> void:
+    let mut i = 0
+    while i < n:
+        buf[i] = (buf[i] * 3 + 7) % 1000003
+        i += 1
+
+def stage_mix(buf: mut ref List[int], n: int) -> void:
+    let mut i = 1
+    while i < n:
+        buf[i] = (buf[i] + buf[i - 1]) % 1000003
+        i += 1
+
+def stage_checksum(buf: ref List[int], n: int) -> int:
+    let mut total = 0
+    let mut i = 0
+    while i < n:
+        total = (total + buf[i]) % 1000000007
+        i += 1
+    return total
+
+def run_ownership_bench(n: int) -> int:
+    let buf: List[int] = []
+    for i in 0..n:
+        buf.push((i * 17 + 5) % 1000)
+    stage_scale(buf, n)
+    stage_mix(buf, n)
+    return stage_checksum(buf, n)
+
+def main() -> int:
+    let res = run_ownership_bench(6553600)
+    print_int(res)
+    return 0

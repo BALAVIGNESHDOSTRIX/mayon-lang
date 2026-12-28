@@ -12,8 +12,8 @@ $cargoToml = if ($PSScriptRoot) { Join-Path $PSScriptRoot "Cargo.toml" } else { 
 $buildLocal = $FromSource -or ($cargoToml -and (Test-Path $cargoToml))
 
 if ($buildLocal) {
-    Write-Host "=== Building Mayon Compiler from source (release) ==="
-    cargo build --release -p mayon-driver -p mayon-rt
+    Write-Host "=== Building Mayon Compiler & MVM from source (release) ==="
+    cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $exeSrc = Join-Path $PSScriptRoot "target\release\mayon.exe"
@@ -22,6 +22,13 @@ if ($buildLocal) {
         exit 1
     }
     Copy-Item -Force $exeSrc (Join-Path $installDir "mayon.exe")
+
+    $mvmSrc = Join-Path $PSScriptRoot "target\release\mvm.exe"
+    if (-not (Test-Path $mvmSrc)) {
+        Write-Error "Could not find built binary at $mvmSrc"
+        exit 1
+    }
+    Copy-Item -Force $mvmSrc (Join-Path $installDir "mvm.exe")
 
     $libSrc = Join-Path $PSScriptRoot "target\release\mayon_rt.lib"
     if (Test-Path $libSrc) {
@@ -45,6 +52,11 @@ if ($buildLocal) {
     $baseUrl = "https://github.com/BALAVIGNESHDOSTRIX/mayon-lang/releases/download/$Version"
     Write-Host "=== Downloading standalone Mayon $Version (no Rust required) ==="
     Invoke-WebRequest -Uri "$baseUrl/mayon-windows-x86_64.exe" -OutFile (Join-Path $installDir "mayon.exe")
+    try {
+        Invoke-WebRequest -Uri "$baseUrl/mvm-windows-x86_64.exe" -OutFile (Join-Path $installDir "mvm.exe")
+    } catch {
+        Write-Warning "mvm-windows-x86_64.exe not found in release assets; `mayon` still supports running .mync bundles directly."
+    }
     try {
         Invoke-WebRequest -Uri "$baseUrl/mayon_rt.lib" -OutFile (Join-Path $installDir "mayon_rt.lib")
     } catch {
@@ -73,6 +85,9 @@ if (($env:Path -split ";") -notcontains $installDir) {
 
 Write-Host "`n=== Mayon installed globally ==="
 Write-Host "Binary:  $installDir\mayon.exe"
+if (Test-Path (Join-Path $installDir "mvm.exe")) {
+    Write-Host "Runtime: $installDir\mvm.exe (Mayon Virtual Machine)"
+}
 if (Test-Path (Join-Path $installDir "mayon_rt.lib")) {
     Write-Host "Staticlib: $installDir\mayon_rt.lib (direct AOT linking enabled)"
 }

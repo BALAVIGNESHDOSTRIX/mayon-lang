@@ -315,6 +315,7 @@ dependencies = [
  "mayon-hir",
  "mayon-lexer",
  "mayon-migrate",
+ "mayon-mvm",
  "mayon-parser",
  "mayon-rt",
  "mayon-typeck",
@@ -345,6 +346,19 @@ dependencies = [
  "mayon-lexer",
  "mayon-parser",
  "mayon-typeck",
+]
+
+[[package]]
+name = "mayon-mvm"
+version = "0.2.0"
+dependencies = [
+ "mayon-borrowck",
+ "mayon-codegen-cranelift",
+ "mayon-hir",
+ "mayon-lexer",
+ "mayon-parser",
+ "mayon-typeck",
+ "mayon-verify",
 ]
 
 [[package]]

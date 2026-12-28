@@ -1,0 +1,59 @@
+# H1-1: Blocked Dense GEMM (512x512 float, tile 32x32, 268.4M FLOPs)
+
+def gemm_blocked(n: int, tile: int) -> float:
+    let a: List[float] = []
+    let b: List[float] = []
+    let c: List[float] = []
+
+    for i in 0..(n * n):
+        if i % 3 == 0:
+            a.push(1.25)
+        else:
+            a.push(0.25)
+        if i % 5 == 0:
+            b.push(1.0)
+        else:
+            b.push(0.5)
+        c.push(0.0)
+
+    let mut ii = 0
+    while ii < n:
+        let mut i_end = ii + tile
+        if i_end > n:
+            i_end = n
+        let mut kk = 0
+        while kk < n:
+            let mut k_end = kk + tile
+            if k_end > n:
+                k_end = n
+            let mut jj = 0
+            while jj < n:
+                let mut j_end = jj + tile
+                if j_end > n:
+                    j_end = n
+                let mut i = ii
+                while i < i_end:
+                    let row_c = i * n
+                    let mut k = kk
+                    while k < k_end:
+                        let aik = a[row_c + k]
+                        let row_b = k * n
+                        let mut j = jj
+                        while j < j_end:
+                            c[row_c + j] = c[row_c + j] + aik * b[row_b + j]
+                            j += 1
+                        k += 1
+                    i += 1
+                jj += tile
+            kk += tile
+        ii += tile
+
+    let mut total = 0.0
+    for idx in 0..(n * n):
+        total = total + c[idx]
+    return total
+
+def main() -> int:
+    let res = gemm_blocked(512, 32)
+    print_float(res)
+    return 0

@@ -4,8 +4,8 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $repoRoot
 
 try {
-    Write-Host "=== 1. Building Mayon Compiler (release) ==="
-    cargo build --release -p mayon-driver -p mayon-rt
+    Write-Host "=== 1. Building Mayon Compiler & MVM (release) ==="
+    cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $stageDir = Join-Path $repoRoot "target\msi_stage"
@@ -17,6 +17,13 @@ try {
         exit 1
     }
     Copy-Item -Force $exeSrc (Join-Path $stageDir "mayon.exe")
+
+    $mvmSrc = Join-Path $repoRoot "target\release\mvm.exe"
+    if (-not (Test-Path $mvmSrc)) {
+        Write-Error "Missing $mvmSrc"
+        exit 1
+    }
+    Copy-Item -Force $mvmSrc (Join-Path $stageDir "mvm.exe")
 
     $libSrc = Join-Path $repoRoot "target\release\mayon_rt.lib"
     if (-not (Test-Path $libSrc)) {

@@ -1,0 +1,8 @@
+# H4-3: Opaque Cross-Team Package (.myni + .mylib)
+
+export def compute_fee(amount: int, tier: int) -> int:
+    requires amount > 0
+    return (amount * (tier + 3)) / 100 + tier
+
+def main() -> int:
+    return compute_fee(100, 1)

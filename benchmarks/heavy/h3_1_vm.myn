@@ -1,0 +1,82 @@
+# H3-1: Bytecode VM Interpreter (10,000,000 instructions, tagged enum + match)
+
+enum Op:
+    Push(int)
+    Add
+    Sub
+    Mul
+    Dup
+    Swap
+    Mod(int)
+
+def run_vm(iters: int) -> int:
+    let prog: List[Op] = []
+    prog.push(Op.Push(3))
+    prog.push(Op.Add)
+    prog.push(Op.Dup)
+    prog.push(Op.Push(7))
+    prog.push(Op.Mul)
+    prog.push(Op.Swap)
+    prog.push(Op.Push(5))
+    prog.push(Op.Add)
+    prog.push(Op.Add)
+    prog.push(Op.Push(11))
+    prog.push(Op.Mul)
+    prog.push(Op.Push(13))
+    prog.push(Op.Sub)
+    prog.push(Op.Dup)
+    prog.push(Op.Push(2))
+    prog.push(Op.Add)
+    prog.push(Op.Add)
+    prog.push(Op.Push(17))
+    prog.push(Op.Add)
+    prog.push(Op.Mod(1000003))
+
+    let stack: List[int] = []
+    for _ in 0..64:
+        stack.push(0)
+
+    let plen = 20
+    let mut acc = 42
+    for _ in 0..iters:
+        stack[0] = acc
+        let mut sp = 1
+        let mut pc = 0
+        while pc < plen:
+            let op = prog[pc]
+            match op:
+                case Op.Push(v):
+                    stack[sp] = v
+                    sp += 1
+                case Op.Add:
+                    let b = stack[sp - 1]
+                    let a = stack[sp - 2]
+                    stack[sp - 2] = a + b
+                    sp -= 1
+                case Op.Sub:
+                    let b = stack[sp - 1]
+                    let a = stack[sp - 2]
+                    stack[sp - 2] = a - b
+                    sp -= 1
+                case Op.Mul:
+                    let b = stack[sp - 1]
+                    let a = stack[sp - 2]
+                    stack[sp - 2] = a * b
+                    sp -= 1
+                case Op.Dup:
+                    stack[sp] = stack[sp - 1]
+                    sp += 1
+                case Op.Swap:
+                    let a = stack[sp - 1]
+                    stack[sp - 1] = stack[sp - 2]
+                    stack[sp - 2] = a
+                case Op.Mod(m):
+                    stack[sp - 1] = stack[sp - 1] % m
+            pc += 1
+        acc = stack[sp - 1]
+    return acc
+
+def main() -> int:
+    let res = run_vm(500000)
+    print_int(res)
+    return 0

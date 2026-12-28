@@ -1,7 +1,9 @@
 /target/
 /docs/
+.github/workflows/ci-release.yml
 *.mylib
 *.myni
+*.mync
 *.obj
 *.exe
 *.pdb

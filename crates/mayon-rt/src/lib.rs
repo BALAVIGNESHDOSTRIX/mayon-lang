@@ -80,35 +80,66 @@ impl Drop for ListObj {
     }
 }
 
+#[repr(C)]
 struct StructObj {
-    refcount: AtomicUsize,
+    data_ptr: AtomicPtr<i64>, // offset 0
+    len: usize,               // offset 8
+    refcount: AtomicUsize,    // offset 16
     data: SyncCell<Box<[i64]>>,
-    field_drops: SyncCell<Box<[Option<extern "C" fn(i64)>]>>,
+    field_drops: SyncCell<Option<Box<[Option<extern "C" fn(i64)>]>>>,
 }
 
 impl Drop for StructObj {
     fn drop(&mut self) {
-        let data = self.data.get_mut();
-        let drops = self.field_drops.get_mut();
-        for (val, drop_opt) in data.iter().zip(drops.iter()) {
-            if let Some(drop_fn) = drop_opt {
-                if *val != 0 {
-                    drop_fn(*val);
+        if let Some(drops) = self.field_drops.get_mut() {
+            let data = self.data.get_mut();
+            for (val, drop_opt) in data.iter().zip(drops.iter()) {
+                if let Some(drop_fn) = drop_opt {
+                    if *val != 0 {
+                        drop_fn(*val);
+                    }
                 }
             }
         }
     }
 }
 
+struct FnvHasher(u64);
+
+impl Default for FnvHasher {
+    #[inline]
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl std::hash::Hasher for FnvHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        self.0 = h;
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FnvHasher>>;
+
 struct DictObj {
     refcount: AtomicUsize,
-    data: SyncCell<HashMap<String, i64>>,
-    val_drop: SyncCell<Option<extern "C" fn(i64)>>,
+    data: SyncCell<FastMap<String, i64>>,
+    val_drop: AtomicUsize,
 }
 
 impl Drop for DictObj {
     fn drop(&mut self) {
-        if let Some(drop_fn) = *self.val_drop.get_mut() {
+        if let Some(drop_fn) = decode_drop_fn(self.val_drop.load(Ordering::Acquire) as i64) {
             for &val in self.data.get_mut().values() {
                 if val != 0 {
                     drop_fn(val);
@@ -334,10 +365,14 @@ pub extern "C" fn __mayon_struct_new(num_fields: i64) -> i64 {
     } else {
         num_fields as usize
     };
+    let mut fields = vec![0i64; count].into_boxed_slice();
+    let data_ptr = AtomicPtr::new(fields.as_mut_ptr());
     let obj = Box::new(StructObj {
+        data_ptr,
+        len: count,
         refcount: AtomicUsize::new(1),
-        data: SyncCell::new(vec![0i64; count].into_boxed_slice()),
-        field_drops: SyncCell::new(vec![None; count].into_boxed_slice()),
+        data: SyncCell::new(fields),
+        field_drops: SyncCell::new(None),
     });
     Box::into_raw(obj) as i64
 }
@@ -349,8 +384,9 @@ pub extern "C" fn __mayon_struct_set_field_drop(handle: i64, idx: i64, drop_fn: 
     }
     let obj = unsafe { &*(handle as *const StructObj) };
     obj.field_drops.with_write(|drops| {
-        if idx >= 0 && (idx as usize) < drops.len() {
-            drops[idx as usize] = decode_drop_fn(drop_fn);
+        if idx >= 0 && (idx as usize) < obj.len {
+            let slice = drops.get_or_insert_with(|| vec![None; obj.len].into_boxed_slice());
+            slice[idx as usize] = decode_drop_fn(drop_fn);
         }
     });
 }
@@ -377,7 +413,7 @@ pub extern "C" fn __mayon_struct_set(handle: i64, idx: i64, val: i64) {
     if old != 0 && old != val {
         let drop_fn = obj
             .field_drops
-            .with_read(|drops| drops.get(idx as usize).copied().flatten());
+            .with_read(|d| d.as_ref().and_then(|s| s.get(idx as usize).copied().flatten()));
         if let Some(f) = drop_fn {
             f(old);
         }
@@ -429,8 +465,8 @@ pub extern "C" fn __mayon_struct_free(handle: i64) {
 pub extern "C" fn dict_new() -> i64 {
     let obj = Box::new(DictObj {
         refcount: AtomicUsize::new(1),
-        data: SyncCell::new(HashMap::new()),
-        val_drop: SyncCell::new(None),
+        data: SyncCell::new(HashMap::default()),
+        val_drop: AtomicUsize::new(0),
     });
     Box::into_raw(obj) as i64
 }
@@ -441,7 +477,7 @@ pub extern "C" fn __mayon_dict_set_val_drop(handle: i64, drop_fn: i64) {
         return;
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    obj.val_drop.with_write(|slot| *slot = decode_drop_fn(drop_fn));
+    obj.val_drop.store(drop_fn as usize, Ordering::Release);
 }
 
 #[no_mangle]
@@ -453,14 +489,21 @@ pub extern "C" fn __mayon_dict_set(handle: i64, key_handle: i64, val: i64) {
         null_handle_trap("dict key", "__mayon_dict_set");
     }
     let obj = unsafe { &*(handle as *const DictObj) };
-    let key = unsafe { CStr::from_ptr(key_handle as *const c_char) }
-        .to_string_lossy()
-        .into_owned();
-    let old = obj.data.with_write(|map| map.insert(key, val));
+    let key = unsafe { CStr::from_ptr(key_handle as *const c_char) }.to_string_lossy();
+    let old = obj.data.with_write(|map| {
+        if let Some(slot) = map.get_mut(key.as_ref()) {
+            let prev = *slot;
+            *slot = val;
+            Some(prev)
+        } else {
+            map.insert(key.into_owned(), val);
+            None
+        }
+    });
     if let Some(old_val) = old {
         if old_val != 0 && old_val != val {
-            let drop_fn = obj.val_drop.with_read(|d| *d);
-            if let Some(f) = drop_fn {
+            let drop_ptr = obj.val_drop.load(Ordering::Acquire);
+            if let Some(f) = decode_drop_fn(drop_ptr as i64) {
                 f(old_val);
             }
         }
@@ -2254,8 +2297,10 @@ pub extern "C" fn http_respond(stream: i64, status: i64, content_type: i64, body
 // Streaming File Handling (Python-like `io` & recursive `fs`)
 // ============================================================================
 
-struct MayonFile {
-    file: std::fs::File,
+enum MayonFile {
+    Reader(std::io::BufReader<std::fs::File>),
+    Writer(std::io::BufWriter<std::fs::File>),
+    ReadWrite(std::fs::File),
 }
 
 #[no_mangle]
@@ -2294,7 +2339,12 @@ pub extern "C" fn io_open(path: i64, mode: i64) -> i64 {
     match opts.open(p.as_ref()) {
         Ok(file) => {
             clear_last_error();
-            Box::into_raw(Box::new(MayonFile { file })) as i64
+            let wrapped = match m.as_ref() {
+                "r" => MayonFile::Reader(std::io::BufReader::with_capacity(64 * 1024, file)),
+                "w" | "a" => MayonFile::Writer(std::io::BufWriter::with_capacity(64 * 1024, file)),
+                _ => MayonFile::ReadWrite(file),
+            };
+            Box::into_raw(Box::new(wrapped)) as i64
         }
         Err(e) => {
             set_last_error(format!("io_open: {}", e));
@@ -2312,7 +2362,15 @@ pub extern "C" fn io_read(f: i64) -> i64 {
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
     let mut buf = Vec::new();
-    match mf.file.read_to_end(&mut buf) {
+    let res = match mf {
+        MayonFile::Reader(r) => r.read_to_end(&mut buf),
+        MayonFile::ReadWrite(file) => file.read_to_end(&mut buf),
+        MayonFile::Writer(_) => {
+            set_last_error("io_read: file not opened for reading");
+            return alloc_tracked_cstring(CString::new("").unwrap());
+        }
+    };
+    match res {
         Ok(_) => {
             clear_last_error();
             let text = String::from_utf8_lossy(&buf);
@@ -2336,7 +2394,15 @@ pub extern "C" fn io_read_n(f: i64, n: i64) -> i64 {
     let mf = unsafe { &mut *(f as *mut MayonFile) };
     let cap = (n as usize).min(64 * 1024 * 1024);
     let mut buf = vec![0u8; cap];
-    match mf.file.read(&mut buf) {
+    let res = match mf {
+        MayonFile::Reader(r) => r.read(&mut buf),
+        MayonFile::ReadWrite(file) => file.read(&mut buf),
+        MayonFile::Writer(_) => {
+            set_last_error("io_read_n: file not opened for reading");
+            return alloc_tracked_cstring(CString::new("").unwrap());
+        }
+    };
+    match res {
         Ok(read_len) => {
             clear_last_error();
             buf.truncate(read_len);
@@ -2354,26 +2420,45 @@ pub extern "C" fn io_read_n(f: i64, n: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn io_readline(f: i64) -> i64 {
-    use std::io::Read;
+    use std::io::{BufRead, Read};
     if f == 0 {
         return alloc_tracked_cstring(CString::new("").unwrap());
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
     let mut line = Vec::new();
-    let mut byte = [0u8; 1];
-    loop {
-        match mf.file.read(&mut byte) {
-            Ok(0) => break,
+    match mf {
+        MayonFile::Reader(r) => match r.read_until(b'\n', &mut line) {
             Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
+                if line.last() == Some(&b'\n') {
+                    line.pop();
                 }
-                line.push(byte[0]);
             }
             Err(e) => {
                 set_last_error(format!("io_readline: {}", e));
                 return alloc_tracked_cstring(CString::new("").unwrap());
             }
+        },
+        MayonFile::ReadWrite(file) => {
+            let mut byte = [0u8; 1];
+            loop {
+                match file.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                        line.push(byte[0]);
+                    }
+                    Err(e) => {
+                        set_last_error(format!("io_readline: {}", e));
+                        return alloc_tracked_cstring(CString::new("").unwrap());
+                    }
+                }
+            }
+        }
+        MayonFile::Writer(_) => {
+            set_last_error("io_readline: file not opened for reading");
+            return alloc_tracked_cstring(CString::new("").unwrap());
         }
     }
     if line.last() == Some(&b'\r') {
@@ -2396,7 +2481,15 @@ pub extern "C" fn io_readlines(f: i64) -> i64 {
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
     let mut buf = Vec::new();
-    if let Err(e) = mf.file.read_to_end(&mut buf) {
+    let res = match mf {
+        MayonFile::Reader(r) => r.read_to_end(&mut buf),
+        MayonFile::ReadWrite(file) => file.read_to_end(&mut buf),
+        MayonFile::Writer(_) => {
+            set_last_error("io_readlines: file not opened for reading");
+            return list;
+        }
+    };
+    if let Err(e) = res {
         set_last_error(format!("io_readlines: {}", e));
         return list;
     }
@@ -2417,13 +2510,29 @@ pub extern "C" fn io_write(f: i64, data: i64) -> i64 {
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
     let bytes = unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes();
-    match mf.file.write(bytes) {
-        Ok(n) => {
-            clear_last_error();
-            n as i64
-        }
-        Err(e) => {
-            set_last_error(format!("io_write: {}", e));
+    match mf {
+        MayonFile::Writer(w) => match w.write_all(bytes) {
+            Ok(()) => {
+                clear_last_error();
+                bytes.len() as i64
+            }
+            Err(e) => {
+                set_last_error(format!("io_write: {}", e));
+                -1
+            }
+        },
+        MayonFile::ReadWrite(file) => match file.write(bytes) {
+            Ok(n) => {
+                clear_last_error();
+                n as i64
+            }
+            Err(e) => {
+                set_last_error(format!("io_write: {}", e));
+                -1
+            }
+        },
+        MayonFile::Reader(_) => {
+            set_last_error("io_write: file not opened for writing");
             -1
         }
     }
@@ -2436,7 +2545,12 @@ pub extern "C" fn io_flush(f: i64) -> i8 {
         return 0;
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
-    match mf.file.flush() {
+    let res = match mf {
+        MayonFile::Writer(w) => w.flush(),
+        MayonFile::ReadWrite(file) => file.flush(),
+        MayonFile::Reader(_) => Ok(()),
+    };
+    match res {
         Ok(()) => {
             clear_last_error();
             1
@@ -2455,7 +2569,12 @@ pub extern "C" fn io_seek(f: i64, offset: i64) -> i64 {
         return -1;
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
-    match mf.file.seek(SeekFrom::Start(offset as u64)) {
+    let res = match mf {
+        MayonFile::Reader(r) => r.seek(SeekFrom::Start(offset as u64)),
+        MayonFile::Writer(w) => w.seek(SeekFrom::Start(offset as u64)),
+        MayonFile::ReadWrite(file) => file.seek(SeekFrom::Start(offset as u64)),
+    };
+    match res {
         Ok(pos) => {
             clear_last_error();
             pos as i64
@@ -2474,7 +2593,12 @@ pub extern "C" fn io_tell(f: i64) -> i64 {
         return -1;
     }
     let mf = unsafe { &mut *(f as *mut MayonFile) };
-    mf.file.stream_position().map(|p| p as i64).unwrap_or(-1)
+    let res = match mf {
+        MayonFile::Reader(r) => r.stream_position(),
+        MayonFile::Writer(w) => w.stream_position(),
+        MayonFile::ReadWrite(file) => file.stream_position(),
+    };
+    res.map(|p| p as i64).unwrap_or(-1)
 }
 
 #[no_mangle]

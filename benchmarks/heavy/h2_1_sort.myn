@@ -1,0 +1,88 @@
+# H2-1: 5M-Element Sort (Quicksort + Mergesort on 5,000,000 integers)
+
+def quicksort(arr: mut ref List[int], lo: int, hi: int) -> void:
+    if lo >= hi:
+        return
+    let mid = lo + (hi - lo) / 2
+    let pivot = arr[mid]
+    let mut i = lo
+    let mut j = hi
+    while i <= j:
+        while arr[i] < pivot:
+            i += 1
+        while arr[j] > pivot:
+            j -= 1
+        if i <= j:
+            let tmp = arr[i]
+            arr[i] = arr[j]
+            arr[j] = tmp
+            i += 1
+            j -= 1
+    if lo < j:
+        quicksort(arr, lo, j)
+    if i < hi:
+        quicksort(arr, i, hi)
+
+def mergesort(arr: mut ref List[int], tmp: mut ref List[int], lo: int, hi: int) -> void:
+    if lo >= hi:
+        return
+    let mid = lo + (hi - lo) / 2
+    mergesort(arr, tmp, lo, mid)
+    mergesort(arr, tmp, mid + 1, hi)
+
+    let mut i = lo
+    let mut j = mid + 1
+    let mut k = lo
+    while i <= mid and j <= hi:
+        if arr[i] <= arr[j]:
+            tmp[k] = arr[i]
+            i += 1
+        else:
+            tmp[k] = arr[j]
+            j += 1
+        k += 1
+    while i <= mid:
+        tmp[k] = arr[i]
+        i += 1
+        k += 1
+    while j <= hi:
+        tmp[k] = arr[j]
+        j += 1
+        k += 1
+    let mut p = lo
+    let end = hi + 1
+    while p < end:
+        arr[p] = tmp[p]
+        p += 1
+
+def run_sort_bench(n: int) -> int:
+    let arr1: List[int] = []
+    let arr2: List[int] = []
+    let tmp: List[int] = []
+
+    let mut seed = 1234567
+    for _ in 0..n:
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        arr1.push(seed)
+        arr2.push(seed)
+        tmp.push(0)
+
+    quicksort(arr1, 0, n - 1)
+    mergesort(arr2, tmp, 0, n - 1)
+
+    let mut checksum = 0
+    for i in 0..(n - 1):
+        if arr1[i] > arr1[i + 1]:
+            return -1
+        if arr1[i] != arr2[i]:
+            return -2
+        if i % 10000 == 0:
+            checksum += arr1[i] % 10000
+    if arr1[n - 1] != arr2[n - 1]:
+        return -2
+    return checksum
+
+def main() -> int:
+    let res = run_sort_bench(5000000)
+    print_int(res)
+    return 0

@@ -418,6 +418,7 @@ impl<'a> MirBuilder<'a> {
                 index,
                 value,
                 span,
+                ..
             } => {
                 let t = self.lower_operand(target, Ownership::MutRef);
                 let i = self.lower_operand(index, Ownership::Ref);
