@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="docs/assets/mayon-logo.svg" alt="Mayon Logo" width="128" height="128" />
-</p>
-
 # Mayon (`v0.2.0`)
 
 **Invented & Developed by:** **BALAVIGNESH M**  
@@ -106,7 +102,7 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `orders(262k)` | `9169761590` | 23.2 ms | **30.3 ms** | **1.31×** | 495.9 ms | **~16× faster** |
 | `matmul(160x160)` | `1433664.25` | 24.8 ms | **38.8 ms** | **1.57×** | 1,334.4 ms | **~34× faster** |
 
-> **Heavy-Lift Suite (`v0.2.0` H1–H4 vs. Rust `-O3`):** See [benchmarks/heavy/README.md](benchmarks/heavy/README.md) and [docs/guide/benchmarks/heavy-lift.mdx](docs/guide/benchmarks/heavy-lift.mdx) for 14 production-scale workloads (512×512 GEMM, 5M Sort, 100k-node Dijkstra, 8-thread MPMC channels, 10M zero-GC heap churn) and 5 memory-safety parity checks.
+> **Heavy-Lift Suite (`v0.2.0` H1–H4 vs. Rust `-O3`):** See [benchmarks/heavy/README.md](benchmarks/heavy/README.md) for 14 production-scale workloads (512×512 GEMM, 5M Sort, 100k-node Dijkstra, 8-thread MPMC channels, 10M zero-GC heap churn) and 5 memory-safety parity checks.
 
 ---
 
@@ -135,7 +131,7 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 - **Synchronization:** `mutex_new`/`lock`/`unlock`/`free`, `atomic_new`/`load`/`store`/`add`/`cas`/`free`, `chan_new`/`send`/`recv`/`try_recv`/`len`/`close`/`free`
 - **Multiprocessing:** `proc_spawn(cmd)`, `proc_pid(handle)`, `proc_wait(handle)`, `proc_try_wait(handle)`, `proc_kill(handle)`, `proc_run(cmd)`, `proc_output(cmd)`
 
-See [docs/07-runtime-stdlib-interop.md](docs/07-runtime-stdlib-interop.md) for the complete C-ABI specification and worker-pool examples.
+See the [Official Documentation](https://docs.mayon-lang.infidos.com) for full stdlib and concurrency guides.
 
 ---
 
@@ -161,13 +157,13 @@ cargo test --workspace
 
 - `interface` definitions & `impl Interface for Struct` blocks, compiler-checked `@decorators`, and comment-preserving `mayon fmt`.
 - Alias-aware bounds-check elimination under `Ergonomic` mode and persistent on-disk `ProofCache`.
-- LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), `async`/`await`, TLS/HTTPS, and DWARF/PDB native debug info — see [docs/09-roadmap.md](docs/09-roadmap.md).
+- LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), `async`/`await`, TLS/HTTPS, and DWARF/PDB native debug info.
 
 ---
 
 ## Documentation & Examples
 
-- **Full Language Design:** [docs/README.md](docs/README.md)
+- **Official Documentation:** [docs.mayon-lang.infidos.com](https://docs.mayon-lang.infidos.com)
 - **Benchmarks (CPython & Rust `-C opt-level=3`):** [benchmarks/README.md](benchmarks/README.md)
 - **Runnable Examples:** [examples/README.md](examples/README.md)
 

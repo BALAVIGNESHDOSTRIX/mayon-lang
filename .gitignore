@@ -1,5 +1,6 @@
 /target/
 /docs/
+/miscellenous/
 .github/workflows/ci-release.yml
 *.mylib
 *.myni
