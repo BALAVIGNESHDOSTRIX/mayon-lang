@@ -644,11 +644,22 @@ fn verify_stmts(
                 target,
                 index,
                 value,
+                bounds_checked,
                 ..
             } => {
                 verify_expr(target, fns, bounded_loop, report)?;
                 verify_expr(index, fns, bounded_loop, report)?;
                 verify_expr(value, fns, bounded_loop, report)?;
+                if let Some((iv, lv)) = bounded_loop {
+                    if let (TypedExprKind::Var(tname), TypedExprKind::Var(iname)) =
+                        (&target.kind, &index.kind)
+                    {
+                        if tname == lv && iname == iv && *bounds_checked {
+                            *bounds_checked = false;
+                            report.bounds_eliminated += 1;
+                        }
+                    }
+                }
             }
             TypedStmt::Match {
                 scrutinee, arms, ..

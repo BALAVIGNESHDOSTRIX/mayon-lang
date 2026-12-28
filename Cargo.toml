@@ -11,6 +11,7 @@ members = [
     "crates/mayon-codegen-cranelift",
     "crates/mayon-rt",
     "crates/mayon-migrate",
+    "crates/mayon-mvm",
     "crates/mayon-driver",
 ]
 

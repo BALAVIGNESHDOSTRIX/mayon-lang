@@ -1,0 +1,47 @@
+# H1-2: Parallel Mandelbrot (2048x2048, max 500 iters, 8 threads)
+
+def mandelbrot_band(band: int) -> int:
+    let size = 2048
+    let max_iter = 500
+    let rows_per_band = 256
+    let d_ci = 2.4 / 2048.0
+    let d_cr = 3.0 / 2048.0
+
+    let mut ci = -1.2
+    let skip_rows = band * rows_per_band
+    for _ in 0..skip_rows:
+        ci = ci + d_ci
+
+    let mut total_iters = 0
+    for py in 0..rows_per_band:
+        let mut cr = -2.0
+        for px in 0..size:
+            let mut zr = 0.0
+            let mut zi = 0.0
+            let mut iter = 0
+            while iter < max_iter:
+                let zr2 = zr * zr
+                let zi2 = zi * zi
+                if zr2 + zi2 > 4.0:
+                    break
+                zi = 2.0 * zr * zi + ci
+                zr = zr2 - zi2 + cr
+                iter += 1
+            total_iters += iter
+            cr = cr + d_cr
+        ci = ci + d_ci
+    return total_iters
+
+def main() -> int:
+    let t0 = thread_spawn(mandelbrot_band, 0)
+    let t1 = thread_spawn(mandelbrot_band, 1)
+    let t2 = thread_spawn(mandelbrot_band, 2)
+    let t3 = thread_spawn(mandelbrot_band, 3)
+    let t4 = thread_spawn(mandelbrot_band, 4)
+    let t5 = thread_spawn(mandelbrot_band, 5)
+    let t6 = thread_spawn(mandelbrot_band, 6)
+    let t7 = thread_spawn(mandelbrot_band, 7)
+
+    let total = thread_join(t0) + thread_join(t1) + thread_join(t2) + thread_join(t3) + thread_join(t4) + thread_join(t5) + thread_join(t6) + thread_join(t7)
+    print_int(total)
+    return 0

@@ -19,12 +19,13 @@ fn print_usage() {
     eprintln!("Usage:");
     eprintln!("  mayon                                  Start the interactive Mayon shell (REPL)");
     eprintln!("  mayon repl                             Start the interactive Mayon shell (REPL)");
-    eprintln!("  mayon <file.myn>                       Run a Mayon source file directly (shorthand for run)");
+    eprintln!("  mayon <file.myn|file.mync>             Run a Mayon source file or portable .mync bundle");
     eprintln!("  mayon lex <file.myn>                   Tokenize a Mayon source file");
     eprintln!("  mayon parse <file.myn>                 Parse a Mayon source file and print AST");
     eprintln!("  mayon check <file1.myn> [file2.myn...] Type-check, borrow-check, and verify in parallel");
-    eprintln!("  mayon run [--release] <file.myn>       Compile with Cranelift JIT and run main()");
-    eprintln!("  mayon build <file.myn> [out_file]      Compile and link standalone native executable");
+    eprintln!("  mayon run [--release] <file.myn|.mync> Compile with Cranelift JIT or run .mync bundle");
+    eprintln!("  mayon build [--portable] <file.myn> [out_file]  Build native executable or portable .mync bundle");
+    eprintln!("  mayon inspect <file.mync>              Inspect a portable .mync bundle");
     eprintln!("  mayon build-lib <file.myn> <out_dir>   Emit opaque .myni interface and .mylib archive");
     eprintln!("  mayon migrate <in.py> <out.myn>        Transpile Python to Mayon + migration-report.md");
     eprintln!("  mayon fmt <file.myn>                   Format a Mayon source file in place");
@@ -320,7 +321,48 @@ fn compile_frontend(
     (typed, warnings, vreport, hir.imports)
 }
 
+fn run_mync_file(path: &str, release_override: Option<bool>) {
+    let ret = mayon_mvm::run_file(Path::new(path), release_override).unwrap_or_else(|e| {
+        eprintln!("mvm error in '{}': {}", path, e);
+        process::exit(1);
+    });
+    println!("main() returned: {}", ret);
+}
+
+fn inspect_mync_file(path: &str) {
+    let bundle = mayon_mvm::read_bundle_file(Path::new(path)).unwrap_or_else(|e| {
+        eprintln!("mvm error in '{}': {}", path, e);
+        process::exit(1);
+    });
+    let release_flag = (bundle.header.flags & mayon_mvm::FLAG_RELEASE_OPT) != 0;
+    let exports: Vec<&str> = bundle
+        .program
+        .functions
+        .iter()
+        .filter(|f| f.exported)
+        .map(|f| f.name.as_str())
+        .collect();
+
+    println!("App Name:         {}", bundle.header.app_name);
+    println!("Format Version:   {}", bundle.header.version);
+    println!("Compiler Version: {}", bundle.header.compiler_version);
+    println!("Checksum:         0x{:016x}", bundle.header.checksum);
+    println!("Default JIT Opt:  {}", if release_flag { "release" } else { "fast" });
+    println!("Structs:          {}", bundle.program.structs.len());
+    println!("Enums:            {}", bundle.program.enums.len());
+    println!("Functions:        {}", bundle.program.functions.len());
+    if exports.is_empty() {
+        println!("Exports:          (none)");
+    } else {
+        println!("Exports:          {}", exports.join(", "));
+    }
+}
+
 fn run_file(path: &str, release: bool) {
+    if path.ends_with(".mync") {
+        run_mync_file(path, if release { Some(true) } else { None });
+        return;
+    }
     let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
     for w in &warnings {
         eprintln!("{}", w);
@@ -496,13 +538,32 @@ fn main() {
                 }
             }
             let path = path_arg.unwrap_or_else(|| {
-                eprintln!("error: missing <file.myn> argument");
+                eprintln!("error: missing <file.myn|file.mync> argument");
                 process::exit(1);
             });
             run_file(path, release);
         }
-        "build" => {
+        "inspect" => {
             let path = args.get(2).unwrap_or_else(|| {
+                eprintln!("error: missing <file.mync> argument");
+                process::exit(1);
+            });
+            inspect_mync_file(path);
+        }
+        "build" => {
+            let mut portable = false;
+            let mut positional: Vec<&str> = Vec::new();
+            for a in &args[2..] {
+                match a.as_str() {
+                    "--portable" | "--mvm" => portable = true,
+                    s if s.starts_with('-') => {
+                        eprintln!("error: unknown build option '{}'", s);
+                        process::exit(1);
+                    }
+                    s => positional.push(s),
+                }
+            }
+            let path = *positional.first().unwrap_or_else(|| {
                 eprintln!("error: missing <file.myn> argument");
                 process::exit(1);
             });
@@ -514,13 +575,37 @@ fn main() {
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("out");
-            let out_file = args.get(3).cloned().unwrap_or_else(|| {
-                if cfg!(windows) {
-                    format!("target/{}.exe", stem)
-                } else {
-                    format!("target/{}", stem)
-                }
-            });
+
+            if portable {
+                let out_file = positional
+                    .get(1)
+                    .map(|s| (*s).to_string())
+                    .unwrap_or_else(|| format!("target/{}.mync", stem));
+                let size = mayon_mvm::write_bundle_file(
+                    Path::new(&out_file),
+                    &typed,
+                    stem,
+                    env!("CARGO_PKG_VERSION"),
+                    true,
+                )
+                .unwrap_or_else(|e| {
+                    eprintln!("error building '{}': {}", out_file, e);
+                    process::exit(1);
+                });
+                println!("built portable MVM bundle: {} ({} bytes)", out_file, size);
+                return;
+            }
+
+            let out_file = positional
+                .get(1)
+                .map(|s| (*s).to_string())
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        format!("target/{}.exe", stem)
+                    } else {
+                        format!("target/{}", stem)
+                    }
+                });
             let obj_ext = if cfg!(windows) { "obj" } else { "o" };
             let obj_path = PathBuf::from(format!("{}.{}", out_file, obj_ext));
             let entry_path = PathBuf::from(format!("{}.entry.rs", out_file));
@@ -868,7 +953,7 @@ fn main() {
             println!("formatted '{}'", path);
         }
         other => {
-            if other.ends_with(".myn") {
+            if other.ends_with(".myn") || other.ends_with(".mync") {
                 run_file(other, false);
             } else {
                 eprintln!("error: unknown command '{}'", other);
@@ -915,5 +1000,32 @@ mod tests {
         assert!(imports.is_empty());
         assert!(warnings.is_empty());
         assert!(!typed.functions.is_empty());
+    }
+
+    #[test]
+    fn test_portable_mync_build_and_run_example() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let example_path = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("01_types.myn");
+        let (typed, _warnings, _vreport, _imports) =
+            compile_frontend(example_path.to_str().unwrap(), BorrowMode::Ergonomic);
+        let temp_mync = env::temp_dir().join("mayon_driver_test_01_types.mync");
+        let size = mayon_mvm::write_bundle_file(
+            &temp_mync,
+            &typed,
+            "01_types",
+            env!("CARGO_PKG_VERSION"),
+            true,
+        )
+        .unwrap();
+        assert!(size > 16);
+        let ret = mayon_mvm::run_file(&temp_mync, None).unwrap();
+        let _ = fs::remove_file(&temp_mync);
+        assert_eq!(ret, 50);
     }
 }

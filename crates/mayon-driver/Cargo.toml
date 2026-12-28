@@ -18,3 +18,4 @@ mayon-verify = { path = "../mayon-verify" }
 mayon-codegen-cranelift = { path = "../mayon-codegen-cranelift" }
 mayon-rt = { path = "../mayon-rt" }
 mayon-migrate = { path = "../mayon-migrate" }
+mayon-mvm = { path = "../mayon-mvm" }

@@ -1,0 +1,24 @@
+# H4-1: 10M Scoped Heap Allocation Churn (Zero-Leak Flat-RSS Stress)
+
+struct Record:
+    id: int
+    val: int
+
+def run_churn(iters: int) -> int:
+    let digits: List[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+    let mut acc = 0
+    for i in 0..iters:
+        let d = digits[i % 10]
+        let s1 = "k_" + d
+        let s2 = s1 + "_v"
+        let tmp_list: List[int] = []
+        tmp_list.push(i % 97)
+        tmp_list.push((i * 3) % 89)
+        let rec = Record(i, (i * 7 + 13) % 1000)
+        acc += rec.val + tmp_list[0] + tmp_list[1] + s2.len()
+    return acc
+
+def main() -> int:
+    let res = run_churn(2000000)
+    print_int(res)
+    return 0

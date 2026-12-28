@@ -146,6 +146,7 @@ pub enum TypedStmt {
         target: TypedExpr,
         index: TypedExpr,
         value: TypedExpr,
+        bounds_checked: bool,
         span: Span,
     },
     Break(Span),
@@ -327,6 +328,13 @@ pub fn check_with_imports(
         FnSig {
             params: vec![Ty::F64],
             ret: Ty::Void,
+        },
+    );
+    fns.insert(
+        "sqrt".to_string(),
+        FnSig {
+            params: vec![Ty::F64],
+            ret: Ty::F64,
         },
     );
     fns.insert(
@@ -1426,6 +1434,7 @@ fn check_stmt(
                 target: ttarget,
                 index: tidx,
                 value: tval,
+                bounds_checked: true,
                 span: *span,
             })
         }

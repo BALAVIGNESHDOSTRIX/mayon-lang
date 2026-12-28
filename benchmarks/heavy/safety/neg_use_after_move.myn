@@ -1,0 +1,10 @@
+def consume(v: own List[int]) -> int:
+    return v.len()
+
+export def bad_move() -> int:
+    let data: List[int] = [1, 2, 3]
+    let a = consume(data)
+    return a + data.len()
+
+def main() -> int:
+    return bad_move()

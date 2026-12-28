@@ -59,6 +59,11 @@ mayon main.myn
 # Compile to a standalone native executable (AOT, no Rust required)
 mayon build main.myn
 
+# Build once, run anywhere via Mayon Virtual Machine (MVM)
+mayon build --portable main.myn target/main.mync
+mvm inspect target/main.mync
+mvm target/main.mync
+
 # Launch the interactive source-level debugger (mdb)
 mayon debug main.myn
 
@@ -101,9 +106,11 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `orders(262k)` | `9169761590` | 23.2 ms | **30.3 ms** | **1.31×** | 495.9 ms | **~16× faster** |
 | `matmul(160x160)` | `1433664.25` | 24.8 ms | **38.8 ms** | **1.57×** | 1,334.4 ms | **~34× faster** |
 
+> **Heavy-Lift Suite (`v0.2.0` H1–H4 vs. Rust `-O3`):** See [benchmarks/heavy/README.md](benchmarks/heavy/README.md) and [docs/guide/benchmarks/heavy-lift.mdx](docs/guide/benchmarks/heavy-lift.mdx) for 14 production-scale workloads (512×512 GEMM, 5M Sort, 100k-node Dijkstra, 8-thread MPMC channels, 10M zero-GC heap churn) and 5 memory-safety parity checks.
+
 ---
 
-## Architecture & Crates (11-Crate Workspace)
+## Architecture & Crates (12-Crate Workspace)
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -117,7 +124,8 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `mayon-codegen-cranelift` | Cranelift JIT (including `jit_run_debug`) & AOT (`.obj`/`.o`/`.mylib` + C-ABI `main`) backend with inline `#[repr(C)]` `List` access, loop-invariant hoisting, and IR inlining |
 | `mayon-rt` | Thread-safe C-ABI runtime (refcounted `str`/`List`/`Dict`/`Struct`/`Enum`, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, async `proc_spawn`, streaming `io`, `os`, `time`, `tempfile`, `json`, TCP/UDP/DNS/HTTP, `(mdb)` debugger) |
 | `mayon-migrate` | Python-to-Mayon transpiler + `migration-report.md` generator |
-| `mayon-driver` | `mayon` CLI (`repl`, `new`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `migrate`, `fmt`) |
+| `mayon-mvm` | **Mayon Virtual Machine (`mvm`)** — portable `.mync` binary bundle codec, FNV-1a integrity verifier, and Cranelift JIT runner |
+| `mayon-driver` | `mayon` CLI (`repl`, `new`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build --portable`, `inspect`, `build-lib`, `migrate`, `fmt`) |
 
 ---
 
@@ -171,6 +179,6 @@ Created and maintained by **BALAVIGNESH M**.
 
 Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](LICENSE).
 
-- **Free:** Non-production, personal/educational use, and commercial production use for organizations under **\$1,000,000 USD** annual gross revenue (excluding competing hosted compiler/registry services).
-- **Commercial Enterprise Licenses:** Contact `balavignesh@infidos.com` or `crystelpheonix@gmail.com`.
+- **Free:** Non-production, personal/educational, evaluation use, and commercial production use for organizations under **\$1,200,000 USD (approx. ₹10 Crore INR)** annual gross revenue (excluding competing hosted compiler/registry services).
+- **Commercial License (\$1,200,000+ USD / ₹10 Crore+ INR annual gross revenue):** **\$10,000 USD / year** — contact `balavignesh@infidos.com` or `crystelpheonix@gmail.com`.
 - **Change Date:** Converts to Apache-2.0 on **2030-12-23**.

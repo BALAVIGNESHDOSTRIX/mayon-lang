@@ -1,0 +1,20 @@
+[package]
+name = "mayon-mvm"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "mvm"
+path = "src/main.rs"
+
+[dependencies]
+mayon-lexer = { path = "../mayon-lexer" }
+mayon-parser = { path = "../mayon-parser" }
+mayon-typeck = { path = "../mayon-typeck" }
+mayon-codegen-cranelift = { path = "../mayon-codegen-cranelift" }
+
+[dev-dependencies]
+mayon-hir = { path = "../mayon-hir" }
+mayon-borrowck = { path = "../mayon-borrowck" }
+mayon-verify = { path = "../mayon-verify" }

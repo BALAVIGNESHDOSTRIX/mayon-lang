@@ -1,0 +1,58 @@
+# H3-2: JSON / Log Ingestion Pipeline (100,000 NDJSON records, io + tempfile + json + Result/?)
+
+import io
+import tempfile
+import json
+
+def validate_record(line: str) -> Result[int, str]:
+    let obj = json.loads(line)
+    if obj == 0:
+        return Err("invalid json")
+    let ok = json.get_bool(obj, "ok")
+    let amt = json.get_int(obj, "amount")
+    json.free(obj)
+    if not ok or amt < 0:
+        return Err("rejected")
+    return Ok(amt)
+
+def process_line(line: str) -> Result[int, str]:
+    let amt = validate_record(line)?
+    return Ok(amt)
+
+def run_pipeline(n: int) -> int:
+    let path = tempfile.mkstemp("mayon_h3_", ".ndjson")
+    let wf = io.open(path, "w")
+    let mut seed = 1234567
+    for i in 0..n:
+        seed = (seed * 1103515245 + 12345) % 2147483647
+        let mut amt = seed % 500 + 1
+        if i % 13 == 0:
+            amt = -1
+        let ok = (i % 17 != 0)
+        let obj = json.obj_new()
+        json.obj_set_int(obj, "id", i)
+        json.obj_set_int(obj, "amount", amt)
+        json.obj_set_bool(obj, "ok", ok)
+        let s = json.dumps(obj)
+        json.free(obj)
+        io.write(wf, s + "\n")
+    io.close(wf)
+
+    let rf = io.open(path, "r")
+    let mut valid_sum = 0
+    let mut err_count = 0
+    for _ in 0..n:
+        let line = io.readline(rf)
+        match process_line(line):
+            case Ok(v):
+                valid_sum += v
+            case Err(_):
+                err_count += 1
+    io.close(rf)
+    tempfile.cleanup(path)
+    return valid_sum + err_count
+
+def main() -> int:
+    let res = run_pipeline(100000)
+    print_int(res)
+    return 0

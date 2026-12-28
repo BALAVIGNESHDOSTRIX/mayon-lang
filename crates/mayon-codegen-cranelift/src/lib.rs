@@ -1,6 +1,6 @@
 //! Cranelift JIT and `.mylib` / `.myni` opaque package codegen for Mayon.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -1258,6 +1258,364 @@ fn collect_hoistable_lists(
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum AffineIndex {
+    Direct,
+    AddVar(String),
+    SubVar(String),
+}
+
+type InnermostLoopBounds = (String, String, Option<String>, Vec<(String, AffineIndex)>);
+
+fn analyze_innermost_loop_bounds(
+    cond: &TypedExpr,
+    body: &[TypedStmt],
+    hoisted_lists: &HashMap<String, (Value, Value)>,
+    vars: &HashMap<String, (Variable, Ty)>,
+) -> Option<InnermostLoopBounds> {
+    fn has_nested_while(stmts: &[TypedStmt]) -> bool {
+        for s in stmts {
+            match s {
+                TypedStmt::While { .. } => return true,
+                TypedStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    if has_nested_while(then_body) || has_nested_while(else_body) {
+                        return true;
+                    }
+                }
+                TypedStmt::Match { arms, .. } if arms.iter().any(|a| has_nested_while(&a.body)) => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+    if has_nested_while(body) {
+        return None;
+    }
+
+    let (idx_var, upper_var) = match &cond.kind {
+        TypedExprKind::Binary {
+            op: BinOp::Lt,
+            lhs,
+            rhs,
+        } => match (&lhs.kind, &rhs.kind) {
+            (TypedExprKind::Var(iv), TypedExprKind::Var(uv))
+                if iv != uv && lhs.ty == Ty::I64 && rhs.ty == Ty::I64 =>
+            {
+                (iv.clone(), uv.clone())
+            }
+            _ => return None,
+        },
+        _ => return None,
+    };
+
+    let mut assigned_vars: HashSet<String> = HashSet::new();
+    let mut idx_step_ok = true;
+    let mut idx_step_var: Option<String> = None;
+    let mut saw_idx_assign = false;
+
+    fn collect_assigns(
+        stmts: &[TypedStmt],
+        idx_var: &str,
+        assigned_vars: &mut HashSet<String>,
+        idx_step_ok: &mut bool,
+        idx_step_var: &mut Option<String>,
+        saw_idx_assign: &mut bool,
+    ) {
+        for s in stmts {
+            match s {
+                TypedStmt::Let { name, .. } => {
+                    if name == idx_var {
+                        *idx_step_ok = false;
+                    }
+                    assigned_vars.insert(name.clone());
+                }
+                TypedStmt::Assign { target, value, .. } => {
+                    assigned_vars.insert(target.clone());
+                    if target == idx_var {
+                        *saw_idx_assign = true;
+                        let valid = match &value.kind {
+                            TypedExprKind::Binary {
+                                op: BinOp::Add,
+                                lhs,
+                                rhs,
+                            } => {
+                                let other = match (&lhs.kind, &rhs.kind) {
+                                    (TypedExprKind::Var(v), _) if v == idx_var => Some(rhs.as_ref()),
+                                    (_, TypedExprKind::Var(v)) if v == idx_var => Some(lhs.as_ref()),
+                                    _ => None,
+                                };
+                                match other.map(|e| &e.kind) {
+                                    Some(TypedExprKind::Int(k)) if *k > 0 => true,
+                                    Some(TypedExprKind::Var(sv)) => {
+                                        if idx_step_var.as_ref().is_some_and(|prev| prev != sv) {
+                                            false
+                                        } else {
+                                            *idx_step_var = Some(sv.clone());
+                                            true
+                                        }
+                                    }
+                                    _ => false,
+                                }
+                            }
+                            _ => false,
+                        };
+                        if !valid {
+                            *idx_step_ok = false;
+                        }
+                    }
+                }
+                TypedStmt::If {
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    collect_assigns(
+                        then_body,
+                        idx_var,
+                        assigned_vars,
+                        idx_step_ok,
+                        idx_step_var,
+                        saw_idx_assign,
+                    );
+                    collect_assigns(
+                        else_body,
+                        idx_var,
+                        assigned_vars,
+                        idx_step_ok,
+                        idx_step_var,
+                        saw_idx_assign,
+                    );
+                }
+                TypedStmt::Match { arms, .. } => {
+                    for a in arms {
+                        collect_assigns(
+                            &a.body,
+                            idx_var,
+                            assigned_vars,
+                            idx_step_ok,
+                            idx_step_var,
+                            saw_idx_assign,
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    collect_assigns(
+        body,
+        &idx_var,
+        &mut assigned_vars,
+        &mut idx_step_ok,
+        &mut idx_step_var,
+        &mut saw_idx_assign,
+    );
+
+    if !idx_step_ok || !saw_idx_assign || assigned_vars.contains(&upper_var) {
+        return None;
+    }
+    if let Some(ref sv) = idx_step_var {
+        if assigned_vars.contains(sv)
+            || !vars.get(sv).is_some_and(|(_, ty)| *ty == Ty::I64)
+        {
+            return None;
+        }
+    }
+
+    let classify_affine = |index: &TypedExpr| -> Option<AffineIndex> {
+        match &index.kind {
+            TypedExprKind::Var(v) if v == &idx_var => Some(AffineIndex::Direct),
+            TypedExprKind::Binary {
+                op: BinOp::Add,
+                lhs,
+                rhs,
+            } => {
+                let base = match (&lhs.kind, &rhs.kind) {
+                    (TypedExprKind::Var(v), TypedExprKind::Var(b)) if v == &idx_var => Some(b),
+                    (TypedExprKind::Var(b), TypedExprKind::Var(v)) if v == &idx_var => Some(b),
+                    _ => None,
+                }?;
+                if !assigned_vars.contains(base)
+                    && vars.get(base).is_some_and(|(_, ty)| *ty == Ty::I64)
+                {
+                    Some(AffineIndex::AddVar(base.clone()))
+                } else {
+                    None
+                }
+            }
+            TypedExprKind::Binary {
+                op: BinOp::Sub,
+                lhs,
+                rhs,
+            } => {
+                if let (TypedExprKind::Var(v), TypedExprKind::Var(b)) = (&lhs.kind, &rhs.kind) {
+                    if v == &idx_var
+                        && !assigned_vars.contains(b)
+                        && vars.get(b).is_some_and(|(_, ty)| *ty == Ty::I64)
+                    {
+                        return Some(AffineIndex::SubVar(b.clone()));
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    };
+
+    let mut checks_per_list: HashMap<String, HashSet<AffineIndex>> = HashMap::new();
+    let mut bad_lists: HashSet<String> = HashSet::new();
+
+    fn scan_expr_accesses(
+        e: &TypedExpr,
+        hoisted_lists: &HashMap<String, (Value, Value)>,
+        classify_affine: &dyn Fn(&TypedExpr) -> Option<AffineIndex>,
+        checks_per_list: &mut HashMap<String, HashSet<AffineIndex>>,
+        bad_lists: &mut HashSet<String>,
+    ) {
+        match &e.kind {
+            TypedExprKind::Index { target, index, .. } => {
+                scan_expr_accesses(target, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                scan_expr_accesses(index, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                if let TypedExprKind::Var(name) = &target.kind {
+                    if hoisted_lists.contains_key(name) && !is_heap_ty(&e.ty) {
+                        if let Some(aff) = classify_affine(index) {
+                            checks_per_list.entry(name.clone()).or_default().insert(aff);
+                        } else {
+                            bad_lists.insert(name.clone());
+                        }
+                    }
+                }
+            }
+            TypedExprKind::ListLit(es)
+            | TypedExprKind::Call { args: es, .. }
+            | TypedExprKind::StructInit { args: es, .. }
+            | TypedExprKind::EnumInit { args: es, .. } => {
+                for a in es {
+                    scan_expr_accesses(a, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+            }
+            TypedExprKind::MethodCall { target, args, .. } => {
+                scan_expr_accesses(target, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                for a in args {
+                    scan_expr_accesses(a, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+            }
+            TypedExprKind::FieldAccess { target, .. }
+            | TypedExprKind::Unary { expr: target, .. }
+            | TypedExprKind::Try { expr: target } => {
+                scan_expr_accesses(target, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+            }
+            TypedExprKind::Binary { lhs, rhs, .. } => {
+                scan_expr_accesses(lhs, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                scan_expr_accesses(rhs, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_stmt_accesses(
+        stmts: &[TypedStmt],
+        hoisted_lists: &HashMap<String, (Value, Value)>,
+        classify_affine: &dyn Fn(&TypedExpr) -> Option<AffineIndex>,
+        checks_per_list: &mut HashMap<String, HashSet<AffineIndex>>,
+        bad_lists: &mut HashSet<String>,
+    ) {
+        for s in stmts {
+            match s {
+                TypedStmt::Let { value, .. }
+                | TypedStmt::Assign { value, .. }
+                | TypedStmt::ExprStmt { expr: value, .. } => {
+                    scan_expr_accesses(value, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+                TypedStmt::Return { value: Some(v), .. } => {
+                    scan_expr_accesses(v, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+                TypedStmt::Return { value: None, .. } => {}
+                TypedStmt::FieldAssign { target, value, .. } => {
+                    scan_expr_accesses(target, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_expr_accesses(value, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+                TypedStmt::IndexAssign {
+                    target,
+                    index,
+                    value,
+                    ..
+                } => {
+                    scan_expr_accesses(target, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_expr_accesses(index, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_expr_accesses(value, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    if let TypedExprKind::Var(name) = &target.kind {
+                        if hoisted_lists.contains_key(name) && !is_heap_ty(&value.ty) {
+                            if let Some(aff) = classify_affine(index) {
+                                checks_per_list.entry(name.clone()).or_default().insert(aff);
+                            } else {
+                                bad_lists.insert(name.clone());
+                            }
+                        }
+                    }
+                }
+                TypedStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                    ..
+                } => {
+                    scan_expr_accesses(cond, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_stmt_accesses(then_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_stmt_accesses(else_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+                TypedStmt::While { cond, body, .. } => {
+                    scan_expr_accesses(cond, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_stmt_accesses(body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+                TypedStmt::Match {
+                    scrutinee, arms, ..
+                } => {
+                    scan_expr_accesses(scrutinee, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    for a in arms {
+                        scan_stmt_accesses(&a.body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    }
+                }
+                TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            }
+        }
+    }
+
+    scan_stmt_accesses(
+        body,
+        hoisted_lists,
+        &classify_affine,
+        &mut checks_per_list,
+        &mut bad_lists,
+    );
+
+    let mut out = Vec::new();
+    let mut list_names: Vec<String> = checks_per_list.keys().cloned().collect();
+    list_names.sort();
+    for lname in list_names {
+        if bad_lists.contains(&lname) {
+            continue;
+        }
+        if let Some(affs) = checks_per_list.get(&lname) {
+            for aff in affs {
+                out.push((lname.clone(), aff.clone()));
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some((idx_var, upper_var, idx_step_var, out))
+    }
+}
+
 fn compile_fn<M: Module>(
     f: &TypedFn,
     module: &mut M,
@@ -1310,6 +1668,7 @@ fn compile_fn<M: Module>(
             ret_type: f.ret_type.clone(),
             allow_inline_list,
             hoisted_lists: HashMap::new(),
+            unchecked_loop_lists: HashSet::new(),
             inlinable_fns,
             inline_return_bb: None,
             inline_depth: 0,
@@ -1379,6 +1738,7 @@ struct FnLowerer<'a, 'b, M: Module> {
     ret_type: Ty,
     allow_inline_list: bool,
     hoisted_lists: HashMap<String, (Value, Value)>, // list_var -> (data_ptr, len)
+    unchecked_loop_lists: HashSet<String>,
     inlinable_fns: &'b HashMap<String, TypedFn>,
     inline_return_bb: Option<Block>,
     inline_depth: usize,
@@ -1498,6 +1858,55 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             }
             _ => {}
         }
+    }
+
+    fn load_struct_slot(&mut self, handle: Value, slot: usize) -> Value {
+        if self.allow_inline_list {
+            let flags = MemFlags::trusted();
+            let data_ptr = self.builder.ins().load(types::I64, flags, handle, 0);
+            self.builder
+                .ins()
+                .load(types::I64, flags, data_ptr, (slot * 8) as i32)
+        } else {
+            let idx = self.builder.ins().iconst(types::I64, slot as i64);
+            self.call_runtime("__mayon_struct_get", &[handle, idx]).unwrap()
+        }
+    }
+
+    fn lower_while_body(&mut self, cond: &TypedExpr, body: &[TypedStmt]) -> Result<(), String> {
+        let header_bb = self.builder.create_block();
+        let body_bb = self.builder.create_block();
+        let exit_bb = self.builder.create_block();
+
+        self.builder.ins().jump(header_bb, &[]);
+
+        self.builder.switch_to_block(header_bb);
+        let cval = self
+            .lower_expr(cond)?
+            .ok_or_else(|| "missing while condition".to_string())?;
+        self.release_temps();
+        self.builder.ins().brif(cval, body_bb, &[], exit_bb, &[]);
+
+        self.builder.switch_to_block(body_bb);
+        self.builder.seal_block(body_bb);
+        self.loop_stack
+            .push((header_bb, exit_bb, self.owned_scopes.len()));
+        let saved_vars = self.vars.clone();
+        self.owned_scopes.push(Vec::new());
+        let body_term = self.lower_stmts(body)?;
+        self.vars = saved_vars;
+        if !body_term {
+            self.release_top_scope();
+            self.builder.ins().jump(header_bb, &[]);
+        } else {
+            self.owned_scopes.pop();
+        }
+        self.loop_stack.pop();
+
+        self.builder.seal_block(header_bb);
+        self.builder.switch_to_block(exit_bb);
+        self.builder.seal_block(exit_bb);
+        Ok(())
     }
 
     fn release_top_scope(&mut self) {
@@ -1763,8 +2172,10 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
                 self.builder.switch_to_block(then_bb);
                 self.builder.seal_block(then_bb);
+                let saved_then_vars = self.vars.clone();
                 self.owned_scopes.push(Vec::new());
                 let then_term = self.lower_stmts(then_body)?;
+                self.vars = saved_then_vars;
                 if !then_term {
                     self.release_top_scope();
                     self.builder.ins().jump(merge_bb, &[]);
@@ -1774,8 +2185,10 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
                 self.builder.switch_to_block(else_bb);
                 self.builder.seal_block(else_bb);
+                let saved_else_vars = self.vars.clone();
                 self.owned_scopes.push(Vec::new());
                 let else_term = self.lower_stmts(else_body)?;
+                self.vars = saved_else_vars;
                 if !else_term {
                     self.release_top_scope();
                     self.builder.ins().jump(merge_bb, &[]);
@@ -1804,32 +2217,97 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     }
                 }
 
-                let header_bb = self.builder.create_block();
-                let body_bb = self.builder.create_block();
-                let exit_bb = self.builder.create_block();
-
-                self.builder.ins().jump(header_bb, &[]);
-
-                self.builder.switch_to_block(header_bb);
-                let cval = self
-                    .lower_expr(cond)?
-                    .ok_or_else(|| "missing while condition".to_string())?;
-                self.release_temps();
-                self.builder.ins().brif(cval, body_bb, &[], exit_bb, &[]);
-
-                self.builder.switch_to_block(body_bb);
-                self.builder.seal_block(body_bb);
-                self.loop_stack
-                    .push((header_bb, exit_bb, self.owned_scopes.len()));
-                self.owned_scopes.push(Vec::new());
-                let body_term = self.lower_stmts(body)?;
-                if !body_term {
-                    self.release_top_scope();
-                    self.builder.ins().jump(header_bb, &[]);
+                let version_info = if self.allow_inline_list && self.unchecked_loop_lists.is_empty()
+                {
+                    analyze_innermost_loop_bounds(cond, body, &self.hoisted_lists, &self.vars)
                 } else {
-                    self.owned_scopes.pop();
+                    None
+                };
+
+                if let Some((idx_var, upper_var, step_var_opt, checks)) = version_info {
+                    let idx_init = self.builder.use_var(self.vars[&idx_var].0);
+                    let upper_val = self.builder.use_var(self.vars[&upper_var].0);
+                    let last_idx = self.builder.ins().iadd_imm(upper_val, -1);
+
+                    let mut guard_ok =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::SignedLessThan, idx_init, upper_val);
+                    if let Some(sv) = step_var_opt {
+                        let s_val = self.builder.use_var(self.vars[&sv].0);
+                        let zero = self.builder.ins().iconst(types::I64, 0);
+                        let step_pos =
+                            self.builder
+                                .ins()
+                                .icmp(IntCC::SignedGreaterThan, s_val, zero);
+                        guard_ok = self.builder.ins().band(guard_ok, step_pos);
+                    }
+
+                    let mut fast_lists: Vec<String> = Vec::new();
+                    for (list_name, affine) in &checks {
+                        let (_, len) = self.hoisted_lists[list_name];
+                        let (min_i, max_i) = match affine {
+                            AffineIndex::Direct => (idx_init, last_idx),
+                            AffineIndex::AddVar(base) => {
+                                let b = self.builder.use_var(self.vars[base].0);
+                                (
+                                    self.builder.ins().iadd(b, idx_init),
+                                    self.builder.ins().iadd(b, last_idx),
+                                )
+                            }
+                            AffineIndex::SubVar(base) => {
+                                let b = self.builder.use_var(self.vars[base].0);
+                                (
+                                    self.builder.ins().isub(idx_init, b),
+                                    self.builder.ins().isub(last_idx, b),
+                                )
+                            }
+                        };
+                        let order_ok = self.builder.ins().icmp(
+                            IntCC::SignedLessThanOrEqual,
+                            min_i,
+                            max_i,
+                        );
+                        let min_ok = self
+                            .builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, min_i, len);
+                        let max_ok = self
+                            .builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThan, max_i, len);
+                        let pair_ok = self.builder.ins().band(order_ok, min_ok);
+                        let all_ok = self.builder.ins().band(pair_ok, max_ok);
+                        guard_ok = self.builder.ins().band(guard_ok, all_ok);
+                        fast_lists.push(list_name.clone());
+                    }
+
+                    let fast_entry_bb = self.builder.create_block();
+                    let slow_entry_bb = self.builder.create_block();
+                    let after_bb = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(guard_ok, fast_entry_bb, &[], slow_entry_bb, &[]);
+
+                    self.builder.switch_to_block(fast_entry_bb);
+                    self.builder.seal_block(fast_entry_bb);
+                    for lname in fast_lists {
+                        self.unchecked_loop_lists.insert(lname);
+                    }
+                    self.lower_while_body(cond, body)?;
+                    self.unchecked_loop_lists.clear();
+                    self.builder.ins().jump(after_bb, &[]);
+
+                    self.builder.switch_to_block(slow_entry_bb);
+                    self.builder.seal_block(slow_entry_bb);
+                    self.lower_while_body(cond, body)?;
+                    self.builder.ins().jump(after_bb, &[]);
+
+                    self.builder.switch_to_block(after_bb);
+                    self.builder.seal_block(after_bb);
+                } else {
+                    self.lower_while_body(cond, body)?;
                 }
-                self.loop_stack.pop();
 
                 for (name, old) in prev_hoisted {
                     if let Some(v) = old {
@@ -1838,10 +2316,6 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         self.hoisted_lists.remove(&name);
                     }
                 }
-
-                self.builder.seal_block(header_bb);
-                self.builder.switch_to_block(exit_bb);
-                self.builder.seal_block(exit_bb);
                 Ok(false)
             }
             TypedStmt::Break(_) => {
@@ -1877,66 +2351,73 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     self.retain_val(val_i64, &value.ty);
                 }
                 self.release_temps();
-                let idx = self.builder.ins().iconst(types::I64, *field_idx as i64);
-                self.call_runtime("__mayon_struct_set", &[handle, idx, val_i64]);
+                if self.allow_inline_list && !is_heap_ty(&value.ty) {
+                    let flags = MemFlags::trusted();
+                    let data_ptr = self.builder.ins().load(types::I64, flags, handle, 0);
+                    self.builder
+                        .ins()
+                        .store(flags, val_i64, data_ptr, (*field_idx * 8) as i32);
+                } else {
+                    let idx = self.builder.ins().iconst(types::I64, *field_idx as i64);
+                    self.call_runtime("__mayon_struct_set", &[handle, idx, val_i64]);
+                }
                 Ok(false)
             }
             TypedStmt::IndexAssign {
                 target,
                 index,
                 value,
+                bounds_checked,
                 ..
             } => {
                 let handle = self.lower_expr(target)?.unwrap();
                 let idx = self.lower_expr(index)?.unwrap();
                 let raw = self.lower_expr(value)?.unwrap();
-                let val_i64 = self.pack_to_i64(raw, &value.ty);
-                if is_heap_ty(&value.ty) && !self.take_temp(raw) {
-                    self.retain_val(val_i64, &value.ty);
-                }
-                self.release_temps();
                 if self.allow_inline_list && !is_heap_ty(&value.ty) {
+                    self.release_temps();
                     let flags = MemFlags::trusted();
-                    let (data_ptr, len) = match &target.kind {
-                        TypedExprKind::Var(name) => {
-                            if let Some(&pair) = self.hoisted_lists.get(name) {
-                                pair
-                            } else {
-                                (
-                                    self.builder.ins().load(types::I64, flags, handle, 0),
-                                    self.builder.ins().load(types::I64, flags, handle, 8),
-                                )
-                            }
-                        }
-                        _ => (
-                            self.builder.ins().load(types::I64, flags, handle, 0),
-                            self.builder.ins().load(types::I64, flags, handle, 8),
-                        ),
+                    let hoisted = match &target.kind {
+                        TypedExprKind::Var(name) => self.hoisted_lists.get(name).copied(),
+                        _ => None,
                     };
-                    let in_bounds =
+                    let is_unchecked = !*bounds_checked
+                        || matches!(&target.kind, TypedExprKind::Var(name) if self.unchecked_loop_lists.contains(name));
+                    let data_ptr = if is_unchecked {
+                        match hoisted {
+                            Some((p, _)) => p,
+                            None => self.builder.ins().load(types::I64, flags, handle, 0),
+                        }
+                    } else {
+                        let (dp, len) = match hoisted {
+                            Some(pair) => pair,
+                            None => (
+                                self.builder.ins().load(types::I64, flags, handle, 0),
+                                self.builder.ins().load(types::I64, flags, handle, 8),
+                            ),
+                        };
+                        let in_bounds =
+                            self.builder
+                                .ins()
+                                .icmp(IntCC::UnsignedLessThan, idx, len);
                         self.builder
                             .ins()
-                            .icmp(IntCC::UnsignedLessThan, idx, len);
-                    let fast_bb = self.builder.create_block();
-                    let slow_bb = self.builder.create_block();
-                    let done_bb = self.builder.create_block();
-                    self.builder.ins().brif(in_bounds, fast_bb, &[], slow_bb, &[]);
-
-                    self.builder.switch_to_block(fast_bb);
-                    self.builder.seal_block(fast_bb);
+                            .trapz(in_bounds, TrapCode::unwrap_user(2));
+                        dp
+                    };
                     let off = self.builder.ins().ishl_imm(idx, 3);
                     let elem_addr = self.builder.ins().iadd(data_ptr, off);
-                    self.builder.ins().store(flags, val_i64, elem_addr, 0);
-                    self.builder.ins().jump(done_bb, &[]);
-
-                    self.builder.switch_to_block(slow_bb);
-                    self.builder.seal_block(slow_bb);
-                    self.call_runtime("__mayon_list_set", &[handle, idx, val_i64]);
-                    self.builder.ins().jump(done_bb, &[]);
-
-                    self.builder.switch_to_block(done_bb);
-                    self.builder.seal_block(done_bb);
+                    if value.ty == Ty::F64 {
+                        self.builder.ins().store(flags, raw, elem_addr, 0);
+                    } else {
+                        let val_i64 = self.pack_to_i64(raw, &value.ty);
+                        self.builder.ins().store(flags, val_i64, elem_addr, 0);
+                    }
                 } else {
+                    let val_i64 = self.pack_to_i64(raw, &value.ty);
+                    if is_heap_ty(&value.ty) && !self.take_temp(raw) {
+                        self.retain_val(val_i64, &value.ty);
+                    }
+                    self.release_temps();
                     self.call_runtime("__mayon_list_set", &[handle, idx, val_i64]);
                 }
                 Ok(false)
@@ -1944,10 +2425,48 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             TypedStmt::Match {
                 scrutinee, arms, ..
             } => {
+                fn stmts_assign_var(stmts: &[TypedStmt], name: &str) -> bool {
+                    for s in stmts {
+                        match s {
+                            TypedStmt::Assign { target, .. } if target == name => return true,
+                            TypedStmt::If {
+                                then_body,
+                                else_body,
+                                ..
+                            } => {
+                                if stmts_assign_var(then_body, name)
+                                    || stmts_assign_var(else_body, name)
+                                {
+                                    return true;
+                                }
+                            }
+                            TypedStmt::While { body, .. } => {
+                                if stmts_assign_var(body, name) {
+                                    return true;
+                                }
+                            }
+                            TypedStmt::Match { arms, .. }
+                                if arms.iter().any(|a| stmts_assign_var(&a.body, name)) =>
+                            {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    false
+                }
+
+                let borrowed_var_scrut = match &scrutinee.kind {
+                    TypedExprKind::Var(vname) if is_heap_ty(&scrutinee.ty) => {
+                        !arms.iter().any(|a| stmts_assign_var(&a.body, vname))
+                    }
+                    _ => false,
+                };
+
                 let scrut_val = self
                     .lower_expr(scrutinee)?
                     .ok_or_else(|| "missing match scrutinee".to_string())?;
-                if is_heap_ty(&scrutinee.ty) && !self.take_temp(scrut_val) {
+                if is_heap_ty(&scrutinee.ty) && !borrowed_var_scrut && !self.take_temp(scrut_val) {
                     self.retain_val(scrut_val, &scrutinee.ty);
                 }
                 self.release_temps();
@@ -1956,8 +2475,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     scrutinee.ty,
                     Ty::Enum(_) | Ty::Option(_) | Ty::Result(_, _)
                 ) {
-                    let slot0 = self.builder.ins().iconst(types::I64, 0);
-                    Some(self.call_runtime("__mayon_struct_get", &[scrut_val, slot0]).unwrap())
+                    Some(self.load_struct_slot(scrut_val, 0))
                 } else {
                     None
                 };
@@ -2019,10 +2537,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                             if bname == "_" {
                                 continue;
                             }
-                            let slot = self.builder.ins().iconst(types::I64, (i + 1) as i64);
-                            let raw_i64 = self
-                                .call_runtime("__mayon_struct_get", &[scrut_val, slot])
-                                .unwrap();
+                            let raw_i64 = self.load_struct_slot(scrut_val, i + 1);
                             let val = self.unpack_from_i64(raw_i64, bty);
                             if is_heap_ty(bty) {
                                 self.retain_val(val, bty);
@@ -2041,7 +2556,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         }
                     }
 
+                    let saved_arm_vars = self.vars.clone();
                     let arm_term = self.lower_stmts(&arm.body)?;
+                    self.vars = saved_arm_vars;
                     for (bname, prev) in saved_vars.into_iter().rev() {
                         if let Some(p) = prev {
                             self.vars.insert(bname, p);
@@ -2070,7 +2587,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 self.builder.seal_block(merge_bb);
                 if all_terminated {
                     self.builder.ins().trap(TrapCode::unwrap_user(1));
-                } else if is_heap_ty(&scrutinee.ty) {
+                } else if is_heap_ty(&scrutinee.ty) && !borrowed_var_scrut {
                     self.release_val(scrut_val, &scrutinee.ty);
                 }
                 Ok(all_terminated)
@@ -2136,22 +2653,16 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             } => {
                 let t = self.lower_expr(target)?.unwrap();
                 let idx = self.lower_expr(index)?.unwrap();
-                let raw = if self.allow_inline_list {
+                if self.allow_inline_list {
                     let flags = MemFlags::trusted();
                     let hoisted = match &target.kind {
                         TypedExprKind::Var(name) => self.hoisted_lists.get(name).copied(),
                         _ => None,
                     };
-                    if !*bounds_checked {
-                        let data_ptr = match hoisted {
-                            Some((p, _)) => p,
-                            None => self.builder.ins().load(types::I64, flags, t, 0),
-                        };
-                        let off = self.builder.ins().ishl_imm(idx, 3);
-                        let elem_addr = self.builder.ins().iadd(data_ptr, off);
-                        self.builder.ins().load(types::I64, flags, elem_addr, 0)
-                    } else {
-                        let (data_ptr, len) = match hoisted {
+                    let is_unchecked = !*bounds_checked
+                        || matches!(&target.kind, TypedExprKind::Var(name) if self.unchecked_loop_lists.contains(name));
+                    let data_ptr = if !is_unchecked {
+                        let (dp, len) = match hoisted {
                             Some(pair) => pair,
                             None => (
                                 self.builder.ins().load(types::I64, flags, t, 0),
@@ -2162,27 +2673,23 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                             self.builder
                                 .ins()
                                 .icmp(IntCC::UnsignedLessThan, idx, len);
-                        let fast_bb = self.builder.create_block();
-                        let slow_bb = self.builder.create_block();
-                        let done_bb = self.builder.create_block();
-                        self.builder.append_block_param(done_bb, types::I64);
-                        self.builder.ins().brif(in_bounds, fast_bb, &[], slow_bb, &[]);
-
-                        self.builder.switch_to_block(fast_bb);
-                        self.builder.seal_block(fast_bb);
-                        let off = self.builder.ins().ishl_imm(idx, 3);
-                        let elem_addr = self.builder.ins().iadd(data_ptr, off);
-                        let v_fast = self.builder.ins().load(types::I64, flags, elem_addr, 0);
-                        self.builder.ins().jump(done_bb, &[v_fast]);
-
-                        self.builder.switch_to_block(slow_bb);
-                        self.builder.seal_block(slow_bb);
-                        let v_slow = self.call_runtime("__mayon_list_get", &[t, idx]).unwrap();
-                        self.builder.ins().jump(done_bb, &[v_slow]);
-
-                        self.builder.switch_to_block(done_bb);
-                        self.builder.seal_block(done_bb);
-                        self.builder.block_params(done_bb)[0]
+                        self.builder
+                            .ins()
+                            .trapz(in_bounds, TrapCode::unwrap_user(2));
+                        dp
+                    } else {
+                        match hoisted {
+                            Some((p, _)) => p,
+                            None => self.builder.ins().load(types::I64, flags, t, 0),
+                        }
+                    };
+                    let off = self.builder.ins().ishl_imm(idx, 3);
+                    let elem_addr = self.builder.ins().iadd(data_ptr, off);
+                    if expr.ty == Ty::F64 {
+                        Ok(Some(self.builder.ins().load(types::F64, flags, elem_addr, 0)))
+                    } else {
+                        let raw = self.builder.ins().load(types::I64, flags, elem_addr, 0);
+                        Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
                     }
                 } else {
                     let fn_name = if *bounds_checked {
@@ -2190,9 +2697,9 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     } else {
                         "__mayon_list_get_unchecked"
                     };
-                    self.call_runtime(fn_name, &[t, idx]).unwrap()
-                };
-                Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
+                    let raw = self.call_runtime(fn_name, &[t, idx]).unwrap();
+                    Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
+                }
             }
             TypedExprKind::MethodCall {
                 target,
@@ -2246,29 +2753,24 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     }
                     (Ty::Str, "len") => Ok(self.call_runtime("__mayon_str_len", &[t])),
                     (Ty::Option(_), "is_some") => {
-                        let slot0 = self.builder.ins().iconst(types::I64, 0);
-                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let tag = self.load_struct_slot(t, 0);
                         Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 1)))
                     }
                     (Ty::Option(_), "is_none") => {
-                        let slot0 = self.builder.ins().iconst(types::I64, 0);
-                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let tag = self.load_struct_slot(t, 0);
                         Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 0)))
                     }
                     (Ty::Result(_, _), "is_ok") => {
-                        let slot0 = self.builder.ins().iconst(types::I64, 0);
-                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let tag = self.load_struct_slot(t, 0);
                         Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 0)))
                     }
                     (Ty::Result(_, _), "is_err") => {
-                        let slot0 = self.builder.ins().iconst(types::I64, 0);
-                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let tag = self.load_struct_slot(t, 0);
                         Ok(Some(self.builder.ins().icmp_imm(IntCC::Equal, tag, 1)))
                     }
                     (Ty::Option(_), "unwrap_or") | (Ty::Result(_, _), "unwrap_or") => {
                         let ok_tag = if matches!(target.ty, Ty::Option(_)) { 1i64 } else { 0i64 };
-                        let slot0 = self.builder.ins().iconst(types::I64, 0);
-                        let tag = self.call_runtime("__mayon_struct_get", &[t, slot0]).unwrap();
+                        let tag = self.load_struct_slot(t, 0);
                         let is_ok = self.builder.ins().icmp_imm(IntCC::Equal, tag, ok_tag);
 
                         let ok_bb = self.builder.create_block();
@@ -2281,8 +2783,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
                         self.builder.switch_to_block(ok_bb);
                         self.builder.seal_block(ok_bb);
-                        let slot1 = self.builder.ins().iconst(types::I64, 1);
-                        let raw = self.call_runtime("__mayon_struct_get", &[t, slot1]).unwrap();
+                        let raw = self.load_struct_slot(t, 1);
                         let ok_val = self.unpack_from_i64(raw, &expr.ty);
                         self.builder.ins().jump(merge_bb, &[ok_val]);
 
@@ -2342,8 +2843,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
             TypedExprKind::Try { expr: inner } => {
                 let handle = self.lower_expr(inner)?.unwrap();
                 let ok_tag = if matches!(inner.ty, Ty::Option(_)) { 1i64 } else { 0i64 };
-                let slot0 = self.builder.ins().iconst(types::I64, 0);
-                let tag = self.call_runtime("__mayon_struct_get", &[handle, slot0]).unwrap();
+                let tag = self.load_struct_slot(handle, 0);
                 let is_ok = self.builder.ins().icmp_imm(IntCC::Equal, tag, ok_tag);
 
                 let ok_bb = self.builder.create_block();
@@ -2374,16 +2874,14 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
                 self.builder.switch_to_block(ok_bb);
                 self.builder.seal_block(ok_bb);
-                let slot1 = self.builder.ins().iconst(types::I64, 1);
-                let raw = self.call_runtime("__mayon_struct_get", &[handle, slot1]).unwrap();
+                let raw = self.load_struct_slot(handle, 1);
                 Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
             }
             TypedExprKind::FieldAccess {
                 target, field_idx, ..
             } => {
                 let handle = self.lower_expr(target)?.unwrap();
-                let idx = self.builder.ins().iconst(types::I64, *field_idx as i64);
-                let raw_i64 = self.call_runtime("__mayon_struct_get", &[handle, idx]).unwrap();
+                let raw_i64 = self.load_struct_slot(handle, *field_idx);
                 Ok(Some(self.unpack_from_i64(raw_i64, &expr.ty)))
             }
             TypedExprKind::Unary { op, expr: inner } => {
@@ -2509,6 +3007,10 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 Ok(Some(res))
             }
             TypedExprKind::Call { callee, args } => {
+                if callee == "sqrt" && args.len() == 1 {
+                    let v = self.lower_expr(&args[0])?.unwrap();
+                    return Ok(Some(self.builder.ins().sqrt(v)));
+                }
                 if self.inline_depth < 2 && callee != &self.current_fn_name {
                     if let Some(callee_fn) = self.inlinable_fns.get(callee) {
                         let mut arg_vals = Vec::with_capacity(args.len());
@@ -2533,6 +3035,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         let saved_ret_ty = std::mem::replace(&mut self.ret_type, callee_fn.ret_type.clone());
                         let saved_fn_name = std::mem::replace(&mut self.current_fn_name, callee_fn.name.clone());
                         let saved_hoisted = std::mem::take(&mut self.hoisted_lists);
+                        let saved_unchecked = std::mem::take(&mut self.unchecked_loop_lists);
                         self.inline_depth += 1;
 
                         let terminated = self.lower_stmts(&callee_fn.body)?;
@@ -2552,6 +3055,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         self.ret_type = saved_ret_ty;
                         self.current_fn_name = saved_fn_name;
                         self.hoisted_lists = saved_hoisted;
+                        self.unchecked_loop_lists = saved_unchecked;
 
                         self.builder.switch_to_block(exit_bb);
                         self.builder.seal_block(exit_bb);
@@ -3288,5 +3792,30 @@ def main() -> int:
         assert!(out.iter().any(|l| l.contains("total = 42")));
         assert!(out.iter().any(|l| l.contains("helper at line 3")));
         assert!(out.iter().any(|l| l.contains("main at line 7")));
+    }
+
+    #[test]
+    fn test_jit_sibling_loop_same_var_name_no_double_free() {
+        let src = "\
+def main() -> int:
+    let digits: List[str] = [\"0\", \"1\", \"2\", \"3\", \"4\"]
+    let keys: List[str] = []
+    for i in 0..5:
+        let k = \"k_\" + digits[i]
+        keys.push(k)
+
+    let totals: Dict[str, int] = dict_new()
+    for i in 0..5:
+        let k = keys[i]
+        totals.set(k, i + 10)
+
+    let mut sum = 0
+    for i in 0..5:
+        let k = keys[i]
+        if totals.has(k):
+            sum += totals.get(k)
+    return sum
+";
+        assert_eq!(run_src(src), 60);
     }
 }
