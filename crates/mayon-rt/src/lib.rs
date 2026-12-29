@@ -3629,6 +3629,7 @@ mod tests {
 
     #[test]
     fn test_os_fs_env_path_proc() {
+        let _g = RT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join("mayon_rt_os_pkg_test");
         let _ = std::fs::remove_dir_all(&base);
         let c_base = CString::new(base.to_str().unwrap()).unwrap();
