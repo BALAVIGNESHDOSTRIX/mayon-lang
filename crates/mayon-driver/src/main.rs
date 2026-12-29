@@ -149,7 +149,7 @@ fn try_direct_system_link(
         }
         cmd.arg(staticlib);
         if cfg!(windows) {
-            cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32"]);
+            cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-lsynchronization"]);
         } else {
             cmd.args(["-lpthread", "-ldl", "-lm"]);
         }
