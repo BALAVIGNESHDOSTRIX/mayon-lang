@@ -468,6 +468,10 @@ fn emit_object_internal(
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| e.to_string())?;
+    #[cfg(not(windows))]
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| e.to_string())?;
     let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
