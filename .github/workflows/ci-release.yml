@@ -17,16 +17,19 @@ jobs:
             bin: target/release/mayon.exe
             mvm_artifact: mvm-windows-x86_64.exe
             mvm_bin: target/release/mvm.exe
+            exe_ext: ".exe"
           - os: ubuntu-latest
             artifact: mayon-linux-x86_64
             bin: target/release/mayon
             mvm_artifact: mvm-linux-x86_64
             mvm_bin: target/release/mvm
+            exe_ext: ""
           - os: macos-latest
             artifact: mayon-macos-arm64
             bin: target/release/mayon
             mvm_artifact: mvm-macos-arm64
             mvm_bin: target/release/mvm
+            exe_ext: ""
 
     runs-on: ${{ matrix.os }}
 
@@ -50,8 +53,8 @@ jobs:
           ${{ matrix.bin }} run examples/01_types.myn
           ${{ matrix.bin }} run examples/07_custom_types_struct.myn
           ${{ matrix.bin }} run examples/09_dict.myn
-          ${{ matrix.bin }} build examples/01_types.myn target/smoke_01
-          ./target/smoke_01
+          ${{ matrix.bin }} build examples/01_types.myn target/smoke_01${{ matrix.exe_ext }}
+          ./target/smoke_01${{ matrix.exe_ext }}
           ${{ matrix.bin }} build --portable examples/01_types.myn target/smoke_01.mync
           ${{ matrix.mvm_bin }} target/smoke_01.mync
 
