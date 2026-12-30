@@ -163,7 +163,7 @@ fn declare_runtime_imports<M: Module>(
     module: &mut M,
     func_ids: &mut HashMap<String, (FuncId, Ty)>,
 ) -> Result<(), String> {
-    let specs: [(&str, &[Type], Option<Type>, Ty); 187] = [
+    let specs: [(&str, &[Type], Option<Type>, Ty); 242] = [
         ("print_int", &[types::I64], None, Ty::Void),
         ("print_float", &[types::F64], None, Ty::Void),
         ("print_bool", &[types::I8], None, Ty::Void),
@@ -327,6 +327,61 @@ fn declare_runtime_imports<M: Module>(
         ("mayon_str_to_bool", &[types::I64], Some(types::I8), Ty::Bool),
         ("mayon_task_spawn", &[types::I64, types::I64], Some(types::I64), Ty::I64),
         ("mayon_task_await", &[types::I64], Some(types::I64), Ty::I64),
+        ("math_sin", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_cos", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_tan", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_sqrt", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_pow", &[types::F64, types::F64], Some(types::F64), Ty::F64),
+        ("math_log", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_log10", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_exp", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_floor", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_ceil", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_round", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_fabs", &[types::F64], Some(types::F64), Ty::F64),
+        ("math_pi", &[], Some(types::F64), Ty::F64),
+        ("math_e", &[], Some(types::F64), Ty::F64),
+        ("re_is_match", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("re_find", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("re_replace", &[types::I64, types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("re_split", &[types::I64, types::I64], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("dt_now_utc", &[], Some(types::I64), Ty::Str),
+        ("dt_today", &[], Some(types::I64), Ty::Str),
+        ("dt_timestamp", &[], Some(types::I64), Ty::I64),
+        ("dt_from_timestamp", &[types::I64], Some(types::I64), Ty::Str),
+        ("log_set_level", &[types::I64], None, Ty::Void),
+        ("log_debug", &[types::I64], None, Ty::Void),
+        ("log_info", &[types::I64], None, Ty::Void),
+        ("log_warn", &[types::I64], None, Ty::Void),
+        ("log_error", &[types::I64], None, Ty::Void),
+        ("hash_sha256", &[types::I64], Some(types::I64), Ty::Str),
+        ("hash_sha512", &[types::I64], Some(types::I64), Ty::Str),
+        ("hash_hmac_sha256", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("secrets_token_hex", &[types::I64], Some(types::I64), Ty::Str),
+        ("secrets_randbelow", &[types::I64], Some(types::I64), Ty::I64),
+        ("b64_encode", &[types::I64], Some(types::I64), Ty::Str),
+        ("b64_decode", &[types::I64], Some(types::I64), Ty::Str),
+        ("b64_urlsafe_encode", &[types::I64], Some(types::I64), Ty::Str),
+        ("b64_urlsafe_decode", &[types::I64], Some(types::I64), Ty::Str),
+        ("url_quote", &[types::I64], Some(types::I64), Ty::Str),
+        ("url_unquote", &[types::I64], Some(types::I64), Ty::Str),
+        ("csv_parse_row", &[types::I64], Some(types::I64), Ty::List(Box::new(Ty::Str))),
+        ("csv_format_row", &[types::I64], Some(types::I64), Ty::Str),
+        ("zlib_compress_b64", &[types::I64], Some(types::I64), Ty::Str),
+        ("zlib_decompress_b64", &[types::I64], Some(types::I64), Ty::Str),
+        ("uuid_v4", &[], Some(types::I64), Ty::Str),
+        ("uuid_v7", &[], Some(types::I64), Ty::Str),
+        ("subproc_run_stdout", &[types::I64], Some(types::I64), Ty::Str),
+        ("subproc_run_status", &[types::I64], Some(types::I64), Ty::I64),
+        ("test_assert_true", &[types::I8, types::I64], None, Ty::Void),
+        ("test_assert_eq_int", &[types::I64, types::I64, types::I64], None, Ty::Void),
+        ("test_assert_eq_str", &[types::I64, types::I64, types::I64], None, Ty::Void),
+        ("test_summary", &[], Some(types::I64), Ty::I64),
+        ("sqlite_open", &[types::I64], Some(types::I64), Ty::I64),
+        ("sqlite_execute", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
+        ("sqlite_query_int", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("sqlite_query_str", &[types::I64, types::I64], Some(types::I64), Ty::Str),
+        ("sqlite_close", &[types::I64], None, Ty::Void),
         ("fs_append", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
         ("fs_mkdir", &[types::I64], Some(types::I8), Ty::Bool),
         ("fs_rmdir", &[types::I64], Some(types::I8), Ty::Bool),
@@ -776,6 +831,61 @@ fn jit_run_internal(program: &TypedProgram, release: bool, debug_mode: bool) -> 
     jit_builder.symbol("mayon_str_to_bool", mayon_rt::mayon_str_to_bool as *const u8);
     jit_builder.symbol("mayon_task_spawn", mayon_rt::mayon_task_spawn as *const u8);
     jit_builder.symbol("mayon_task_await", mayon_rt::mayon_task_await as *const u8);
+    jit_builder.symbol("math_sin", mayon_rt::math_sin as *const u8);
+    jit_builder.symbol("math_cos", mayon_rt::math_cos as *const u8);
+    jit_builder.symbol("math_tan", mayon_rt::math_tan as *const u8);
+    jit_builder.symbol("math_sqrt", mayon_rt::math_sqrt as *const u8);
+    jit_builder.symbol("math_pow", mayon_rt::math_pow as *const u8);
+    jit_builder.symbol("math_log", mayon_rt::math_log as *const u8);
+    jit_builder.symbol("math_log10", mayon_rt::math_log10 as *const u8);
+    jit_builder.symbol("math_exp", mayon_rt::math_exp as *const u8);
+    jit_builder.symbol("math_floor", mayon_rt::math_floor as *const u8);
+    jit_builder.symbol("math_ceil", mayon_rt::math_ceil as *const u8);
+    jit_builder.symbol("math_round", mayon_rt::math_round as *const u8);
+    jit_builder.symbol("math_fabs", mayon_rt::math_fabs as *const u8);
+    jit_builder.symbol("math_pi", mayon_rt::math_pi as *const u8);
+    jit_builder.symbol("math_e", mayon_rt::math_e as *const u8);
+    jit_builder.symbol("re_is_match", mayon_rt::re_is_match as *const u8);
+    jit_builder.symbol("re_find", mayon_rt::re_find as *const u8);
+    jit_builder.symbol("re_replace", mayon_rt::re_replace as *const u8);
+    jit_builder.symbol("re_split", mayon_rt::re_split as *const u8);
+    jit_builder.symbol("dt_now_utc", mayon_rt::dt_now_utc as *const u8);
+    jit_builder.symbol("dt_today", mayon_rt::dt_today as *const u8);
+    jit_builder.symbol("dt_timestamp", mayon_rt::dt_timestamp as *const u8);
+    jit_builder.symbol("dt_from_timestamp", mayon_rt::dt_from_timestamp as *const u8);
+    jit_builder.symbol("log_set_level", mayon_rt::log_set_level as *const u8);
+    jit_builder.symbol("log_debug", mayon_rt::log_debug as *const u8);
+    jit_builder.symbol("log_info", mayon_rt::log_info as *const u8);
+    jit_builder.symbol("log_warn", mayon_rt::log_warn as *const u8);
+    jit_builder.symbol("log_error", mayon_rt::log_error as *const u8);
+    jit_builder.symbol("hash_sha256", mayon_rt::hash_sha256 as *const u8);
+    jit_builder.symbol("hash_sha512", mayon_rt::hash_sha512 as *const u8);
+    jit_builder.symbol("hash_hmac_sha256", mayon_rt::hash_hmac_sha256 as *const u8);
+    jit_builder.symbol("secrets_token_hex", mayon_rt::secrets_token_hex as *const u8);
+    jit_builder.symbol("secrets_randbelow", mayon_rt::secrets_randbelow as *const u8);
+    jit_builder.symbol("b64_encode", mayon_rt::b64_encode as *const u8);
+    jit_builder.symbol("b64_decode", mayon_rt::b64_decode as *const u8);
+    jit_builder.symbol("b64_urlsafe_encode", mayon_rt::b64_urlsafe_encode as *const u8);
+    jit_builder.symbol("b64_urlsafe_decode", mayon_rt::b64_urlsafe_decode as *const u8);
+    jit_builder.symbol("url_quote", mayon_rt::url_quote as *const u8);
+    jit_builder.symbol("url_unquote", mayon_rt::url_unquote as *const u8);
+    jit_builder.symbol("csv_parse_row", mayon_rt::csv_parse_row as *const u8);
+    jit_builder.symbol("csv_format_row", mayon_rt::csv_format_row as *const u8);
+    jit_builder.symbol("zlib_compress_b64", mayon_rt::zlib_compress_b64 as *const u8);
+    jit_builder.symbol("zlib_decompress_b64", mayon_rt::zlib_decompress_b64 as *const u8);
+    jit_builder.symbol("uuid_v4", mayon_rt::uuid_v4 as *const u8);
+    jit_builder.symbol("uuid_v7", mayon_rt::uuid_v7 as *const u8);
+    jit_builder.symbol("subproc_run_stdout", mayon_rt::subproc_run_stdout as *const u8);
+    jit_builder.symbol("subproc_run_status", mayon_rt::subproc_run_status as *const u8);
+    jit_builder.symbol("test_assert_true", mayon_rt::test_assert_true as *const u8);
+    jit_builder.symbol("test_assert_eq_int", mayon_rt::test_assert_eq_int as *const u8);
+    jit_builder.symbol("test_assert_eq_str", mayon_rt::test_assert_eq_str as *const u8);
+    jit_builder.symbol("test_summary", mayon_rt::test_summary as *const u8);
+    jit_builder.symbol("sqlite_open", mayon_rt::sqlite_open as *const u8);
+    jit_builder.symbol("sqlite_execute", mayon_rt::sqlite_execute as *const u8);
+    jit_builder.symbol("sqlite_query_int", mayon_rt::sqlite_query_int as *const u8);
+    jit_builder.symbol("sqlite_query_str", mayon_rt::sqlite_query_str as *const u8);
+    jit_builder.symbol("sqlite_close", mayon_rt::sqlite_close as *const u8);
     jit_builder.symbol("fs_append", mayon_rt::fs_append as *const u8);
     jit_builder.symbol("fs_mkdir", mayon_rt::fs_mkdir as *const u8);
     jit_builder.symbol("fs_rmdir", mayon_rt::fs_rmdir as *const u8);
@@ -985,7 +1095,7 @@ fn program_uses_threads(program: &TypedProgram) -> bool {
                     || then_body.iter().any(stmt_uses_threads)
                     || else_body.iter().any(stmt_uses_threads)
             }
-            TypedStmt::While { label, cond, body, .. } => {
+            TypedStmt::While { cond, body, .. } => {
                 expr_uses_threads(cond) || body.iter().any(stmt_uses_threads)
             }
             TypedStmt::Match {
@@ -1277,7 +1387,7 @@ fn collect_hoistable_lists(
                     scan_stmts(then_body, used, tainted);
                     scan_stmts(else_body, used, tainted);
                 }
-                TypedStmt::While { label, cond, body, .. } => {
+                TypedStmt::While { cond, body, .. } => {
                     scan_expr(cond, used, tainted);
                     scan_stmts(body, used, tainted);
                 }
@@ -1624,7 +1734,7 @@ fn analyze_innermost_loop_bounds(
                     scan_stmt_accesses(then_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                     scan_stmt_accesses(else_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                 }
-                TypedStmt::While { label, cond, body, .. } => {
+                TypedStmt::While { cond, body, .. } => {
                     scan_expr_accesses(cond, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                     scan_stmt_accesses(body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                 }

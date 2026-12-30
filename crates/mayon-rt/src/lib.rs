@@ -3726,6 +3726,782 @@ pub extern "C" fn mayon_str_to_bool(s: i64) -> i8 {
     if !bytes.is_empty() { 1 } else { 0 }
 }
 
+// ---------------------------------------------------------------------------
+// Tier 1 Production Stdlib: math, re, datetime, logging
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn math_sin(x: f64) -> f64 { x.sin() }
+#[no_mangle]
+pub extern "C" fn math_cos(x: f64) -> f64 { x.cos() }
+#[no_mangle]
+pub extern "C" fn math_tan(x: f64) -> f64 { x.tan() }
+#[no_mangle]
+pub extern "C" fn math_sqrt(x: f64) -> f64 { x.sqrt() }
+#[no_mangle]
+pub extern "C" fn math_pow(base: f64, exp: f64) -> f64 { base.powf(exp) }
+#[no_mangle]
+pub extern "C" fn math_log(x: f64) -> f64 { x.ln() }
+#[no_mangle]
+pub extern "C" fn math_log10(x: f64) -> f64 { x.log10() }
+#[no_mangle]
+pub extern "C" fn math_exp(x: f64) -> f64 { x.exp() }
+#[no_mangle]
+pub extern "C" fn math_floor(x: f64) -> f64 { x.floor() }
+#[no_mangle]
+pub extern "C" fn math_ceil(x: f64) -> f64 { x.ceil() }
+#[no_mangle]
+pub extern "C" fn math_round(x: f64) -> f64 { x.round() }
+#[no_mangle]
+pub extern "C" fn math_fabs(x: f64) -> f64 { x.abs() }
+#[no_mangle]
+pub extern "C" fn math_pi() -> f64 { std::f64::consts::PI }
+#[no_mangle]
+pub extern "C" fn math_e() -> f64 { std::f64::consts::E }
+
+#[no_mangle]
+pub extern "C" fn re_is_match(pat: i64, text: i64) -> i8 {
+    if pat == 0 || text == 0 {
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(pat as *const c_char) }.to_string_lossy();
+    let t = unsafe { CStr::from_ptr(text as *const c_char) }.to_string_lossy();
+    match regex::Regex::new(p.as_ref()) {
+        Ok(re) => {
+            clear_last_error();
+            if re.is_match(t.as_ref()) { 1 } else { 0 }
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn re_find(pat: i64, text: i64) -> i64 {
+    if pat == 0 || text == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let p = unsafe { CStr::from_ptr(pat as *const c_char) }.to_string_lossy();
+    let t = unsafe { CStr::from_ptr(text as *const c_char) }.to_string_lossy();
+    match regex::Regex::new(p.as_ref()) {
+        Ok(re) => {
+            clear_last_error();
+            let found = re.find(t.as_ref()).map(|m| m.as_str()).unwrap_or("");
+            let cstr = CString::new(found).unwrap_or_else(|_| CString::new("").unwrap());
+            alloc_tracked_cstring(cstr)
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn re_replace(pat: i64, text: i64, repl: i64) -> i64 {
+    if pat == 0 || text == 0 || repl == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let p = unsafe { CStr::from_ptr(pat as *const c_char) }.to_string_lossy();
+    let t = unsafe { CStr::from_ptr(text as *const c_char) }.to_string_lossy();
+    let r = unsafe { CStr::from_ptr(repl as *const c_char) }.to_string_lossy();
+    match regex::Regex::new(p.as_ref()) {
+        Ok(re) => {
+            clear_last_error();
+            let out = re.replace_all(t.as_ref(), r.as_ref()).into_owned();
+            let cstr = CString::new(out).unwrap_or_else(|_| CString::new("").unwrap());
+            alloc_tracked_cstring(cstr)
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn re_split(pat: i64, text: i64) -> i64 {
+    let list = __mayon_list_new();
+    if pat == 0 || text == 0 {
+        return list;
+    }
+    let p = unsafe { CStr::from_ptr(pat as *const c_char) }.to_string_lossy();
+    let t = unsafe { CStr::from_ptr(text as *const c_char) }.to_string_lossy();
+    match regex::Regex::new(p.as_ref()) {
+        Ok(re) => {
+            clear_last_error();
+            for part in re.split(t.as_ref()) {
+                let cstr = CString::new(part).unwrap_or_else(|_| CString::new("").unwrap());
+                __mayon_list_push(list, alloc_tracked_cstring(cstr));
+            }
+        }
+        Err(e) => set_last_error(e.to_string()),
+    }
+    list
+}
+
+fn format_unix_utc_iso(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, hour, min, sec)
+}
+
+fn current_unix_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[no_mangle]
+pub extern "C" fn dt_timestamp() -> i64 {
+    current_unix_secs()
+}
+
+#[no_mangle]
+pub extern "C" fn dt_from_timestamp(ts: i64) -> i64 {
+    let s = format_unix_utc_iso(ts);
+    alloc_tracked_cstring(CString::new(s).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn dt_now_utc() -> i64 {
+    let s = format_unix_utc_iso(current_unix_secs());
+    alloc_tracked_cstring(CString::new(s).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn dt_today() -> i64 {
+    let iso = format_unix_utc_iso(current_unix_secs());
+    let date_only = &iso[..10];
+    alloc_tracked_cstring(CString::new(date_only).unwrap())
+}
+
+static LOG_LEVEL: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1); // 0=DEBUG, 1=INFO, 2=WARN, 3=ERROR
+
+#[no_mangle]
+pub extern "C" fn log_set_level(level: i64) {
+    LOG_LEVEL.store(level, Ordering::Relaxed);
+}
+
+fn emit_log(min_level: i64, label: &str, msg_ptr: i64) {
+    if LOG_LEVEL.load(Ordering::Relaxed) > min_level {
+        return;
+    }
+    let msg = if msg_ptr == 0 {
+        std::borrow::Cow::Borrowed("")
+    } else {
+        unsafe { CStr::from_ptr(msg_ptr as *const c_char) }.to_string_lossy()
+    };
+    let ts = format_unix_utc_iso(current_unix_secs());
+    println!("[{}] [{}] {}", ts, label, msg);
+}
+
+#[no_mangle]
+pub extern "C" fn log_debug(msg: i64) { emit_log(0, "DEBUG", msg); }
+#[no_mangle]
+pub extern "C" fn log_info(msg: i64) { emit_log(1, "INFO", msg); }
+#[no_mangle]
+pub extern "C" fn log_warn(msg: i64) { emit_log(2, "WARN", msg); }
+#[no_mangle]
+pub extern "C" fn log_error(msg: i64) { emit_log(3, "ERROR", msg); }
+
+// ---------------------------------------------------------------------------
+// Tier 2 Production Stdlib: hashlib, secrets, base64, urllib, csv, zlib
+// ---------------------------------------------------------------------------
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[no_mangle]
+pub extern "C" fn hash_sha256(data: i64) -> i64 {
+    use sha2::Digest;
+    let bytes = if data == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes()
+    };
+    let digest = sha2::Sha256::digest(bytes);
+    alloc_tracked_cstring(CString::new(bytes_to_hex(&digest)).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn hash_sha512(data: i64) -> i64 {
+    use sha2::Digest;
+    let bytes = if data == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes()
+    };
+    let digest = sha2::Sha512::digest(bytes);
+    alloc_tracked_cstring(CString::new(bytes_to_hex(&digest)).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn hash_hmac_sha256(key: i64, msg: i64) -> i64 {
+    use hmac::Mac;
+    let k = if key == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(key as *const c_char) }.to_bytes()
+    };
+    let m = if msg == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(msg as *const c_char) }.to_bytes()
+    };
+    let mut mac = hmac::Hmac::<sha2::Sha256>::new_from_slice(k).expect("HMAC accepts any key size");
+    mac.update(m);
+    let result = mac.finalize().into_bytes();
+    alloc_tracked_cstring(CString::new(bytes_to_hex(&result)).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn secrets_token_hex(nbytes: i64) -> i64 {
+    let n = nbytes.clamp(1, 4096) as usize;
+    let mut buf = vec![0u8; n];
+    if let Err(e) = getrandom::getrandom(&mut buf) {
+        set_last_error(e.to_string());
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    clear_last_error();
+    alloc_tracked_cstring(CString::new(bytes_to_hex(&buf)).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn secrets_randbelow(n: i64) -> i64 {
+    if n <= 1 {
+        return 0;
+    }
+    let mut buf = [0u8; 8];
+    if let Err(e) = getrandom::getrandom(&mut buf) {
+        set_last_error(e.to_string());
+        return 0;
+    }
+    clear_last_error();
+    (u64::from_le_bytes(buf) % (n as u64)) as i64
+}
+
+#[no_mangle]
+pub extern "C" fn b64_encode(data: i64) -> i64 {
+    use base64::Engine;
+    let bytes = if data == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes()
+    };
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    alloc_tracked_cstring(CString::new(encoded).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn b64_decode(b64: i64) -> i64 {
+    use base64::Engine;
+    if b64 == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let s = unsafe { CStr::from_ptr(b64 as *const c_char) }.to_string_lossy();
+    match base64::engine::general_purpose::STANDARD.decode(s.trim().as_bytes()) {
+        Ok(bytes) => {
+            clear_last_error();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            alloc_tracked_cstring(CString::new(text).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn b64_urlsafe_encode(data: i64) -> i64 {
+    use base64::Engine;
+    let bytes = if data == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes()
+    };
+    let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    alloc_tracked_cstring(CString::new(encoded).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn b64_urlsafe_decode(b64: i64) -> i64 {
+    use base64::Engine;
+    if b64 == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let s = unsafe { CStr::from_ptr(b64 as *const c_char) }.to_string_lossy();
+    match base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s.trim().as_bytes()) {
+        Ok(bytes) => {
+            clear_last_error();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            alloc_tracked_cstring(CString::new(text).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn url_quote(s: i64) -> i64 {
+    if s == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let bytes = unsafe { CStr::from_ptr(s as *const c_char) }.to_bytes();
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    alloc_tracked_cstring(CString::new(out).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn url_unquote(s: i64) -> i64 {
+    if s == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let bytes = unsafe { CStr::from_ptr(s as *const c_char) }.to_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let text = String::from_utf8_lossy(&out).into_owned();
+    alloc_tracked_cstring(CString::new(text).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn csv_parse_row(line: i64) -> i64 {
+    let list = __mayon_list_new();
+    if line == 0 {
+        return list;
+    }
+    let text = unsafe { CStr::from_ptr(line as *const c_char) }.to_string_lossy();
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    let mut in_quotes = false;
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            in_quotes = true;
+        } else if c == ',' {
+            fields.push(std::mem::take(&mut cur));
+        } else if c != '\r' && c != '\n' {
+            cur.push(c);
+        }
+    }
+    fields.push(cur);
+    for f in fields {
+        let cstr = CString::new(f).unwrap_or_else(|_| CString::new("").unwrap());
+        __mayon_list_push(list, alloc_tracked_cstring(cstr));
+    }
+    list
+}
+
+#[no_mangle]
+pub extern "C" fn csv_format_row(list_handle: i64) -> i64 {
+    if list_handle == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let list = unsafe { &*(list_handle as *const ListObj) };
+    let formatted = list.data.with_read(|items| {
+        let mut out = Vec::with_capacity(items.len());
+        for &ptr in items.iter() {
+            let s = if ptr == 0 {
+                String::new()
+            } else {
+                unsafe { CStr::from_ptr(ptr as *const c_char) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if s.contains(',') || s.contains('"') || s.contains('\n') {
+                out.push(format!("\"{}\"", s.replace('"', "\"\"")));
+            } else {
+                out.push(s);
+            }
+        }
+        out.join(",")
+    });
+    alloc_tracked_cstring(CString::new(formatted).unwrap_or_else(|_| CString::new("").unwrap()))
+}
+
+#[no_mangle]
+pub extern "C" fn zlib_compress_b64(data: i64) -> i64 {
+    use base64::Engine;
+    use std::io::Write;
+    let bytes = if data == 0 {
+        &b""[..]
+    } else {
+        unsafe { CStr::from_ptr(data as *const c_char) }.to_bytes()
+    };
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    if encoder.write_all(bytes).is_err() {
+        set_last_error("zlib compression failed");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    match encoder.finish() {
+        Ok(compressed) => {
+            clear_last_error();
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&compressed);
+            alloc_tracked_cstring(CString::new(b64).unwrap())
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn zlib_decompress_b64(b64: i64) -> i64 {
+    use base64::Engine;
+    use std::io::Write;
+    if b64 == 0 {
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let s = unsafe { CStr::from_ptr(b64 as *const c_char) }.to_string_lossy();
+    let compressed = match base64::engine::general_purpose::STANDARD.decode(s.trim().as_bytes()) {
+        Ok(b) => b,
+        Err(e) => {
+            set_last_error(e.to_string());
+            return alloc_tracked_cstring(CString::new("").unwrap());
+        }
+    };
+    let mut decoder = flate2::write::ZlibDecoder::new(Vec::new());
+    if decoder.write_all(&compressed).is_err() {
+        set_last_error("zlib decompression failed");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    match decoder.finish() {
+        Ok(plain) => {
+            clear_last_error();
+            let text = String::from_utf8_lossy(&plain).into_owned();
+            alloc_tracked_cstring(CString::new(text).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tier 3 Production Stdlib: uuid, subprocess, unittest, sqlite3
+// ---------------------------------------------------------------------------
+
+fn format_uuid_bytes(b: &[u8; 16]) -> String {
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn uuid_v4() -> i64 {
+    let mut b = [0u8; 16];
+    if let Err(e) = getrandom::getrandom(&mut b) {
+        set_last_error(e.to_string());
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    b[6] = (b[6] & 0x0f) | 0x40; // version 4
+    b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx
+    clear_last_error();
+    alloc_tracked_cstring(CString::new(format_uuid_bytes(&b)).unwrap())
+}
+
+#[no_mangle]
+pub extern "C" fn uuid_v7() -> i64 {
+    let mut b = [0u8; 16];
+    if let Err(e) = getrandom::getrandom(&mut b) {
+        set_last_error(e.to_string());
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let ts_bytes = ms.to_be_bytes(); // 8 bytes; low 6 bytes are 48-bit ms timestamp
+    b[0..6].copy_from_slice(&ts_bytes[2..8]);
+    b[6] = (b[6] & 0x0f) | 0x70; // version 7
+    b[8] = (b[8] & 0x3f) | 0x80; // variant 10xx
+    clear_last_error();
+    alloc_tracked_cstring(CString::new(format_uuid_bytes(&b)).unwrap())
+}
+
+fn run_shell_command(cmd: &str) -> std::io::Result<std::process::Output> {
+    if cfg!(windows) {
+        std::process::Command::new("cmd").args(["/C", cmd]).output()
+    } else {
+        std::process::Command::new("sh").args(["-c", cmd]).output()
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn subproc_run_stdout(cmd: i64) -> i64 {
+    if cmd == 0 {
+        set_last_error("null command in subproc_run_stdout");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let c = unsafe { CStr::from_ptr(cmd as *const c_char) }.to_string_lossy();
+    match run_shell_command(c.as_ref()) {
+        Ok(out) => {
+            clear_last_error();
+            let s = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+            alloc_tracked_cstring(CString::new(s).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn subproc_run_status(cmd: i64) -> i64 {
+    if cmd == 0 {
+        set_last_error("null command in subproc_run_status");
+        return -1;
+    }
+    let c = unsafe { CStr::from_ptr(cmd as *const c_char) }.to_string_lossy();
+    match run_shell_command(c.as_ref()) {
+        Ok(out) => {
+            clear_last_error();
+            out.status.code().unwrap_or(-1) as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            -1
+        }
+    }
+}
+
+static TEST_PASSED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static TEST_FAILED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+#[no_mangle]
+pub extern "C" fn test_assert_true(cond: i8, msg: i64) {
+    if cond != 0 {
+        TEST_PASSED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        TEST_FAILED.fetch_add(1, Ordering::Relaxed);
+        let m = if msg == 0 {
+            std::borrow::Cow::Borrowed("assertion failed")
+        } else {
+            unsafe { CStr::from_ptr(msg as *const c_char) }.to_string_lossy()
+        };
+        eprintln!("FAIL: {}", m);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn test_assert_eq_int(actual: i64, expected: i64, msg: i64) {
+    if actual == expected {
+        TEST_PASSED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        TEST_FAILED.fetch_add(1, Ordering::Relaxed);
+        let m = if msg == 0 {
+            std::borrow::Cow::Borrowed("int mismatch")
+        } else {
+            unsafe { CStr::from_ptr(msg as *const c_char) }.to_string_lossy()
+        };
+        eprintln!("FAIL: {} (expected {}, got {})", m, expected, actual);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn test_assert_eq_str(actual: i64, expected: i64, msg: i64) {
+    let a = if actual == 0 {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(actual as *const c_char) }
+            .to_str()
+            .unwrap_or("")
+    };
+    let e = if expected == 0 {
+        ""
+    } else {
+        unsafe { CStr::from_ptr(expected as *const c_char) }
+            .to_str()
+            .unwrap_or("")
+    };
+    if a == e {
+        TEST_PASSED.fetch_add(1, Ordering::Relaxed);
+    } else {
+        TEST_FAILED.fetch_add(1, Ordering::Relaxed);
+        let m = if msg == 0 {
+            std::borrow::Cow::Borrowed("str mismatch")
+        } else {
+            unsafe { CStr::from_ptr(msg as *const c_char) }.to_string_lossy()
+        };
+        eprintln!("FAIL: {} (expected {:?}, got {:?})", m, e, a);
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn test_summary() -> i64 {
+    let passed = TEST_PASSED.swap(0, Ordering::Relaxed);
+    let failed = TEST_FAILED.swap(0, Ordering::Relaxed);
+    println!("unittest: {} passed, {} failed", passed, failed);
+    failed
+}
+
+#[no_mangle]
+pub extern "C" fn sqlite_open(path: i64) -> i64 {
+    if path == 0 {
+        set_last_error("null path in sqlite_open");
+        return 0;
+    }
+    let p = unsafe { CStr::from_ptr(path as *const c_char) }.to_string_lossy();
+    let res = if p.as_ref() == ":memory:" {
+        rusqlite::Connection::open_in_memory()
+    } else {
+        rusqlite::Connection::open(p.as_ref())
+    };
+    match res {
+        Ok(conn) => {
+            clear_last_error();
+            Box::into_raw(Box::new(Mutex::new(conn))) as i64
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sqlite_execute(db: i64, sql: i64) -> i8 {
+    if db == 0 || sql == 0 {
+        set_last_error("null handle or sql in sqlite_execute");
+        return 0;
+    }
+    let conn = unsafe { &*(db as *const Mutex<rusqlite::Connection>) };
+    let s = unsafe { CStr::from_ptr(sql as *const c_char) }.to_string_lossy();
+    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.execute_batch(s.as_ref()) {
+        Ok(()) => {
+            clear_last_error();
+            1
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sqlite_query_int(db: i64, sql: i64) -> i64 {
+    if db == 0 || sql == 0 {
+        set_last_error("null handle or sql in sqlite_query_int");
+        return 0;
+    }
+    let conn = unsafe { &*(db as *const Mutex<rusqlite::Connection>) };
+    let s = unsafe { CStr::from_ptr(sql as *const c_char) }.to_string_lossy();
+    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.query_row(s.as_ref(), [], |row| row.get::<_, i64>(0)) {
+        Ok(v) => {
+            clear_last_error();
+            v
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sqlite_query_str(db: i64, sql: i64) -> i64 {
+    if db == 0 || sql == 0 {
+        set_last_error("null handle or sql in sqlite_query_str");
+        return alloc_tracked_cstring(CString::new("").unwrap());
+    }
+    let conn = unsafe { &*(db as *const Mutex<rusqlite::Connection>) };
+    let s = unsafe { CStr::from_ptr(sql as *const c_char) }.to_string_lossy();
+    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+    match guard.query_row(s.as_ref(), [], |row| row.get::<_, String>(0)) {
+        Ok(v) => {
+            clear_last_error();
+            alloc_tracked_cstring(CString::new(v).unwrap_or_else(|_| CString::new("").unwrap()))
+        }
+        Err(e) => {
+            set_last_error(e.to_string());
+            alloc_tracked_cstring(CString::new("").unwrap())
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn sqlite_close(db: i64) {
+    if db != 0 {
+        unsafe {
+            drop(Box::from_raw(db as *mut Mutex<rusqlite::Connection>));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

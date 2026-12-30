@@ -1,0 +1,53 @@
+# 17. Tier 2 Production Standard Library
+# Exercises hashlib, secrets, base64, urllib, csv, and zlib.
+
+import hashlib
+import secrets
+import base64
+import urllib
+import csv
+import zlib
+
+
+def main() -> int:
+    # 1. hashlib: SHA-256, SHA-512, and HMAC-SHA256
+    let digest = hashlib.sha256("mayon")
+    let mac = hashlib.hmac_sha256("secret-key", "payload")
+    print_int(len(digest))
+    print_int(len(mac))
+
+    # 2. secrets: cryptographically secure random tokens & bounded integers
+    let tok = secrets.token_hex(16)
+    let r = secrets.randbelow(100)
+    print_int(len(tok))
+    print_bool(r >= 0 and r < 100)
+
+    # 3. base64: standard and URL-safe Base64 encode/decode
+    let enc = base64.b64encode("hello mayon")
+    let dec = base64.b64decode(enc)
+    let uenc = base64.urlsafe_b64encode("a+b/c=")
+    let udec = base64.urlsafe_b64decode(uenc)
+    print_str(enc)
+    print_str(dec)
+    print_str(udec)
+
+    # 4. urllib: RFC 3986 percent-encoding and decoding
+    let quoted = urllib.quote("hello world & more!")
+    let unquoted = urllib.unquote(quoted)
+    print_str(quoted)
+    print_str(unquoted)
+
+    # 5. csv: RFC 4180 row parsing & formatting
+    let row = csv.parse_row("alice,\"10,200\",active")
+    print_int(len(row))
+    print_str(row[0])
+    print_str(row[1])
+    let formatted = csv.format_row(row)
+    print_str(formatted)
+
+    # 6. zlib: compression & decompression round-trip
+    let payload = "mayon-etl-record-mayon-etl-record-mayon-etl-record"
+    let comp = zlib.compress(payload)
+    let decomp = zlib.decompress(comp)
+    print_bool(decomp == payload)
+    return 0

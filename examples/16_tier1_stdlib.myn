@@ -1,0 +1,59 @@
+# 16. Tier 1 Production Standard Library
+# Exercises math, re, datetime, logging, pathlib, and sys.
+
+import math
+import re
+import datetime
+import logging
+import pathlib
+import sys
+
+
+def main() -> int:
+    # 1. logging: structured leveled logs (0=DEBUG, 1=INFO, 2=WARN, 3=ERROR)
+    logging.set_level(0)
+    logging.info("Starting Tier 1 stdlib check")
+    logging.debug("Debug diagnostics enabled")
+
+    # 2. math: trigonometry, powers, logarithms, rounding
+    let hyp = math.sqrt(math.pow(3.0, 2.0) + math.pow(4.0, 2.0))
+    let area = math.round(math.pi() * math.pow(2.0, 2.0))
+    print_float(hyp)
+    print_float(area)
+
+    # 3. re: linear-time Rust regex matching, searching, replacing, splitting
+    let log_line = "user=alice status=200 latency=14ms"
+    let has_status = re.is_match("status=200", log_line)
+    let matched_user = re.find("user=[a-z]+", log_line)
+    let redacted = re.replace("alice", log_line, "REDACTED")
+    let parts = re.split(" ", log_line)
+    print_bool(has_status)
+    print_str(matched_user)
+    print_str(redacted)
+    print_int(len(parts))
+
+    # 4. datetime: ISO-8601 UTC formatting and Unix timestamps
+    let epoch_iso = datetime.from_timestamp(0)
+    let today = datetime.today()
+    let ts = datetime.timestamp()
+    print_str(epoch_iso)
+    print_str(today)
+    print_bool(ts > 1700000000)
+
+    # 5. pathlib: cross-platform paths & file I/O
+    let p = pathlib.join("target", "tier1_demo.txt")
+    let _ok = pathlib.write_text(p, "tier1-ok")
+    if pathlib.exists(p):
+        print_str(pathlib.basename(p))
+        print_str(pathlib.ext(p))
+        print_str(pathlib.read_text(p))
+        let _rm = pathlib.unlink(p)
+
+    # 6. sys: platform, CPU architecture, core count, and CLI args
+    print_str(sys.platform())
+    print_str(sys.arch())
+    print_bool(sys.cpu_count() >= 1)
+    print_bool(sys.argc() >= 1)
+
+    logging.info("Tier 1 stdlib check complete")
+    return 0

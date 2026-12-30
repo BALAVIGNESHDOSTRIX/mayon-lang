@@ -620,11 +620,12 @@ impl Transpiler {
 
         // 2. Check int(time.time() * 1000) pattern -> time_now_ms()
         if let Expr::Name(n) = call.func.as_ref() {
-            if n.id.as_str() == "int" && call.args.len() == 1 {
-                if is_time_ms_mul(&call.args[0], &self.module_aliases, &self.symbol_aliases) {
-                    self.lowered_stdlib_calls += 1;
-                    return "time_now_ms()".to_string();
-                }
+            if n.id.as_str() == "int"
+                && call.args.len() == 1
+                && is_time_ms_mul(&call.args[0], &self.module_aliases, &self.symbol_aliases)
+            {
+                self.lowered_stdlib_calls += 1;
+                return "time_now_ms()".to_string();
             }
             if n.id.as_str() == "len" && call.args.len() == 1 {
                 let rendered = self.render_expr(&call.args[0]);

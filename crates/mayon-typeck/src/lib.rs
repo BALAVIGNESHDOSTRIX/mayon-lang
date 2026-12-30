@@ -451,6 +451,65 @@ pub fn check_with_imports(
             ret: Ty::I64,
         },
     );
+    for (name, params, ret) in [
+        ("math_sin", vec![Ty::F64], Ty::F64),
+        ("math_cos", vec![Ty::F64], Ty::F64),
+        ("math_tan", vec![Ty::F64], Ty::F64),
+        ("math_sqrt", vec![Ty::F64], Ty::F64),
+        ("math_pow", vec![Ty::F64, Ty::F64], Ty::F64),
+        ("math_log", vec![Ty::F64], Ty::F64),
+        ("math_log10", vec![Ty::F64], Ty::F64),
+        ("math_exp", vec![Ty::F64], Ty::F64),
+        ("math_floor", vec![Ty::F64], Ty::F64),
+        ("math_ceil", vec![Ty::F64], Ty::F64),
+        ("math_round", vec![Ty::F64], Ty::F64),
+        ("math_fabs", vec![Ty::F64], Ty::F64),
+        ("math_pi", vec![], Ty::F64),
+        ("math_e", vec![], Ty::F64),
+        ("re_is_match", vec![Ty::Str, Ty::Str], Ty::Bool),
+        ("re_find", vec![Ty::Str, Ty::Str], Ty::Str),
+        ("re_replace", vec![Ty::Str, Ty::Str, Ty::Str], Ty::Str),
+        ("re_split", vec![Ty::Str, Ty::Str], Ty::List(Box::new(Ty::Str))),
+        ("dt_now_utc", vec![], Ty::Str),
+        ("dt_today", vec![], Ty::Str),
+        ("dt_timestamp", vec![], Ty::I64),
+        ("dt_from_timestamp", vec![Ty::I64], Ty::Str),
+        ("log_set_level", vec![Ty::I64], Ty::Void),
+        ("log_debug", vec![Ty::Str], Ty::Void),
+        ("log_info", vec![Ty::Str], Ty::Void),
+        ("log_warn", vec![Ty::Str], Ty::Void),
+        ("log_error", vec![Ty::Str], Ty::Void),
+        ("hash_sha256", vec![Ty::Str], Ty::Str),
+        ("hash_sha512", vec![Ty::Str], Ty::Str),
+        ("hash_hmac_sha256", vec![Ty::Str, Ty::Str], Ty::Str),
+        ("secrets_token_hex", vec![Ty::I64], Ty::Str),
+        ("secrets_randbelow", vec![Ty::I64], Ty::I64),
+        ("b64_encode", vec![Ty::Str], Ty::Str),
+        ("b64_decode", vec![Ty::Str], Ty::Str),
+        ("b64_urlsafe_encode", vec![Ty::Str], Ty::Str),
+        ("b64_urlsafe_decode", vec![Ty::Str], Ty::Str),
+        ("url_quote", vec![Ty::Str], Ty::Str),
+        ("url_unquote", vec![Ty::Str], Ty::Str),
+        ("csv_parse_row", vec![Ty::Str], Ty::List(Box::new(Ty::Str))),
+        ("csv_format_row", vec![Ty::List(Box::new(Ty::Str))], Ty::Str),
+        ("zlib_compress_b64", vec![Ty::Str], Ty::Str),
+        ("zlib_decompress_b64", vec![Ty::Str], Ty::Str),
+        ("uuid_v4", vec![], Ty::Str),
+        ("uuid_v7", vec![], Ty::Str),
+        ("subproc_run_stdout", vec![Ty::Str], Ty::Str),
+        ("subproc_run_status", vec![Ty::Str], Ty::I64),
+        ("test_assert_true", vec![Ty::Bool, Ty::Str], Ty::Void),
+        ("test_assert_eq_int", vec![Ty::I64, Ty::I64, Ty::Str], Ty::Void),
+        ("test_assert_eq_str", vec![Ty::Str, Ty::Str, Ty::Str], Ty::Void),
+        ("test_summary", vec![], Ty::I64),
+        ("sqlite_open", vec![Ty::Str], Ty::I64),
+        ("sqlite_execute", vec![Ty::I64, Ty::Str], Ty::Bool),
+        ("sqlite_query_int", vec![Ty::I64, Ty::Str], Ty::I64),
+        ("sqlite_query_str", vec![Ty::I64, Ty::Str], Ty::Str),
+        ("sqlite_close", vec![Ty::I64], Ty::Void),
+    ] {
+        fns.insert(name.to_string(), FnSig { params, ret });
+    }
     fns.insert(
         "fs_append".to_string(),
         FnSig {
@@ -1090,7 +1149,32 @@ struct CheckCtx<'a> {
 }
 
 fn is_stdlib_module(name: &str) -> bool {
-    matches!(name, "os" | "io" | "net" | "time" | "tempfile" | "json" | "pdb")
+    matches!(
+        name,
+        "os" | "io"
+            | "net"
+            | "time"
+            | "tempfile"
+            | "json"
+            | "pdb"
+            | "math"
+            | "re"
+            | "datetime"
+            | "logging"
+            | "pathlib"
+            | "sys"
+            | "hashlib"
+            | "secrets"
+            | "base64"
+            | "urllib"
+            | "csv"
+            | "zlib"
+            | "http"
+            | "uuid"
+            | "subprocess"
+            | "unittest"
+            | "sqlite3"
+    )
 }
 
 fn resolve_stdlib_fn(module: &str, method: &str) -> Option<&'static str> {
@@ -1191,6 +1275,100 @@ fn resolve_stdlib_fn(module: &str, method: &str) -> Option<&'static str> {
         ("tempfile", "cleanup") => Some("tempfile_cleanup"),
 
         ("pdb", "set_trace" | "breakpoint") => Some("breakpoint"),
+
+        ("math", "sin") => Some("math_sin"),
+        ("math", "cos") => Some("math_cos"),
+        ("math", "tan") => Some("math_tan"),
+        ("math", "sqrt") => Some("math_sqrt"),
+        ("math", "pow") => Some("math_pow"),
+        ("math", "log") => Some("math_log"),
+        ("math", "log10") => Some("math_log10"),
+        ("math", "exp") => Some("math_exp"),
+        ("math", "floor") => Some("math_floor"),
+        ("math", "ceil") => Some("math_ceil"),
+        ("math", "round") => Some("math_round"),
+        ("math", "fabs") => Some("math_fabs"),
+        ("math", "pi") => Some("math_pi"),
+        ("math", "e") => Some("math_e"),
+
+        ("re", "is_match" | "match") => Some("re_is_match"),
+        ("re", "find" | "search") => Some("re_find"),
+        ("re", "replace" | "sub") => Some("re_replace"),
+        ("re", "split") => Some("re_split"),
+
+        ("datetime", "now_utc" | "utcnow") => Some("dt_now_utc"),
+        ("datetime", "today") => Some("dt_today"),
+        ("datetime", "timestamp") => Some("dt_timestamp"),
+        ("datetime", "from_timestamp" | "utcfromtimestamp") => Some("dt_from_timestamp"),
+
+        ("logging", "set_level") => Some("log_set_level"),
+        ("logging", "debug") => Some("log_debug"),
+        ("logging", "info") => Some("log_info"),
+        ("logging", "warn" | "warning") => Some("log_warn"),
+        ("logging", "error") => Some("log_error"),
+
+        ("pathlib", "join") => Some("path_join"),
+        ("pathlib", "basename" | "name") => Some("path_basename"),
+        ("pathlib", "dirname" | "parent") => Some("path_dirname"),
+        ("pathlib", "ext" | "suffix") => Some("path_ext"),
+        ("pathlib", "abs" | "resolve") => Some("path_abs"),
+        ("pathlib", "is_abs") => Some("path_is_abs"),
+        ("pathlib", "exists") => Some("fs_exists"),
+        ("pathlib", "is_file") => Some("fs_is_file"),
+        ("pathlib", "is_dir") => Some("fs_is_dir"),
+        ("pathlib", "read_text") => Some("fs_read"),
+        ("pathlib", "write_text") => Some("fs_write"),
+        ("pathlib", "mkdir") => Some("fs_mkdir_all"),
+        ("pathlib", "unlink") => Some("fs_remove"),
+
+        ("sys", "argv") => Some("os_args"),
+        ("sys", "argc") => Some("os_argc"),
+        ("sys", "exit") => Some("os_exit"),
+        ("sys", "platform") => Some("os_name"),
+        ("sys", "arch") => Some("os_arch"),
+        ("sys", "cpu_count") => Some("cpu_count"),
+
+        ("hashlib", "sha256") => Some("hash_sha256"),
+        ("hashlib", "sha512") => Some("hash_sha512"),
+        ("hashlib", "hmac_sha256") => Some("hash_hmac_sha256"),
+
+        ("secrets", "token_hex") => Some("secrets_token_hex"),
+        ("secrets", "randbelow") => Some("secrets_randbelow"),
+
+        ("base64", "b64encode" | "encode") => Some("b64_encode"),
+        ("base64", "b64decode" | "decode") => Some("b64_decode"),
+        ("base64", "urlsafe_b64encode" | "urlsafe_encode") => Some("b64_urlsafe_encode"),
+        ("base64", "urlsafe_b64decode" | "urlsafe_decode") => Some("b64_urlsafe_decode"),
+
+        ("urllib", "quote" | "urlencode") => Some("url_quote"),
+        ("urllib", "unquote" | "urldecode") => Some("url_unquote"),
+
+        ("csv", "parse_row") => Some("csv_parse_row"),
+        ("csv", "format_row") => Some("csv_format_row"),
+
+        ("zlib", "compress") => Some("zlib_compress_b64"),
+        ("zlib", "decompress") => Some("zlib_decompress_b64"),
+
+        ("http", "get") => Some("http_get"),
+        ("http", "post") => Some("http_post"),
+        ("http", "respond") => Some("http_respond"),
+
+        ("uuid", "uuid4" | "v4") => Some("uuid_v4"),
+        ("uuid", "uuid7" | "v7") => Some("uuid_v7"),
+
+        ("subprocess", "run_stdout" | "check_output") => Some("subproc_run_stdout"),
+        ("subprocess", "run_status" | "call") => Some("subproc_run_status"),
+
+        ("unittest", "assert_true") => Some("test_assert_true"),
+        ("unittest", "assert_eq_int") => Some("test_assert_eq_int"),
+        ("unittest", "assert_eq_str") => Some("test_assert_eq_str"),
+        ("unittest", "summary") => Some("test_summary"),
+
+        ("sqlite3", "connect" | "open") => Some("sqlite_open"),
+        ("sqlite3", "execute") => Some("sqlite_execute"),
+        ("sqlite3", "query_int") => Some("sqlite_query_int"),
+        ("sqlite3", "query_str") => Some("sqlite_query_str"),
+        ("sqlite3", "close") => Some("sqlite_close"),
         _ => None,
     }
 }

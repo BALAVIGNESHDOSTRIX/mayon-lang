@@ -5,3 +5,12 @@ edition.workspace = true
 
 [lib]
 crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+regex = "1"
+sha2 = "0.10"
+hmac = "0.12"
+base64 = "0.22"
+flate2 = "1"
+getrandom = "0.2"
+rusqlite = { version = "0.32", features = ["bundled"] }

@@ -1,0 +1,44 @@
+# 18. Tier 3 Production Standard Library
+# Exercises uuid, subprocess, sqlite3, and unittest.
+
+import uuid
+import subprocess
+import sqlite3
+import unittest
+
+
+def main() -> int:
+    # 1. uuid: RFC 4122 UUIDv4 & RFC 9562 time-ordered UUIDv7
+    let id4 = uuid.uuid4()
+    let id7 = uuid.uuid7()
+    print_str(id4)
+    print_str(id7)
+    unittest.assert_eq_int(len(id4), 36, "uuid4 length")
+    unittest.assert_eq_int(len(id7), 36, "uuid7 length")
+
+    # 2. subprocess: run shell command and check exit code + stdout
+    let status = subprocess.run_status("echo mayon_subproc_ok")
+    let out = subprocess.run_stdout("echo mayon_subproc_ok")
+    unittest.assert_eq_int(status, 0, "subprocess exit 0")
+    unittest.assert_eq_str(out, "mayon_subproc_ok", "subprocess stdout")
+
+    # 3. sqlite3: embedded in-memory SQLite database
+    let db = sqlite3.connect(":memory:")
+    unittest.assert_true(db != 0, "sqlite open")
+    let ok1 = sqlite3.execute(
+        db,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score INTEGER); INSERT INTO users (name, score) VALUES ('alice', 95), ('bob', 88);"
+    )
+    unittest.assert_true(ok1, "sqlite create & insert")
+
+    let count = sqlite3.query_int(db, "SELECT COUNT(*) FROM users;")
+    let top_user = sqlite3.query_str(db, "SELECT name FROM users ORDER BY score DESC LIMIT 1;")
+    let top_score = sqlite3.query_int(db, "SELECT score FROM users ORDER BY score DESC LIMIT 1;")
+    unittest.assert_eq_int(count, 2, "sqlite row count")
+    unittest.assert_eq_str(top_user, "alice", "sqlite top user")
+    unittest.assert_eq_int(top_score, 95, "sqlite top score")
+    sqlite3.close(db)
+
+    # 4. unittest: print summary and return failure count (0 = all passed)
+    let failed = unittest.summary()
+    return failed

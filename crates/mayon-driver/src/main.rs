@@ -45,7 +45,32 @@ fn read_file(path: &str) -> String {
 }
 
 fn is_stdlib_module(name: &str) -> bool {
-    matches!(name, "os" | "io" | "net" | "time" | "tempfile" | "json" | "pdb")
+    matches!(
+        name,
+        "os" | "io"
+            | "net"
+            | "time"
+            | "tempfile"
+            | "json"
+            | "pdb"
+            | "math"
+            | "re"
+            | "datetime"
+            | "logging"
+            | "pathlib"
+            | "sys"
+            | "hashlib"
+            | "secrets"
+            | "base64"
+            | "urllib"
+            | "csv"
+            | "zlib"
+            | "http"
+            | "uuid"
+            | "subprocess"
+            | "unittest"
+            | "sqlite3"
+    )
 }
 
 fn load_imports(source_path: &str, imports: &[String]) -> Vec<ExternalFn> {
