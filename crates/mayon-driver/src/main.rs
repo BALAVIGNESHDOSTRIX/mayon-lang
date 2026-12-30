@@ -188,6 +188,48 @@ fn try_direct_system_link(
     None
 }
 
+fn collect_cargo_dep_dirs(deps_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![deps_dir.to_path_buf()];
+    let build_root = if deps_dir.join("build").is_dir() {
+        Some(deps_dir.join("build"))
+    } else {
+        deps_dir
+            .parent()
+            .map(|p| p.join("build"))
+            .filter(|p| p.is_dir())
+    };
+    if let Some(root) = build_root {
+        if let Ok(crates) = fs::read_dir(root) {
+            for crate_entry in crates.flatten() {
+                if let Ok(hashes) = fs::read_dir(crate_entry.path()) {
+                    for hash_entry in hashes.flatten() {
+                        let out_dir = hash_entry.path().join("out");
+                        if !out_dir.is_dir() {
+                            continue;
+                        }
+                        let has_lib = fs::read_dir(&out_dir)
+                            .ok()
+                            .into_iter()
+                            .flatten()
+                            .flatten()
+                            .any(|f| {
+                                let p = f.path();
+                                matches!(
+                                    p.extension().and_then(|e| e.to_str()),
+                                    Some("rlib" | "rmeta" | "lib" | "a" | "dll" | "so" | "dylib")
+                                )
+                            });
+                        if has_lib {
+                            dirs.push(out_dir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
 fn find_mayon_rt_rlib() -> Result<(PathBuf, PathBuf), String> {
     if let Ok(explicit) = env::var("MAYON_RT_LIB") {
         let p = PathBuf::from(&explicit);
@@ -847,6 +889,61 @@ fn main() {
         mayon_rt::__mayon_dbg_step as *const () as usize,
         mayon_rt::__mayon_dbg_set_local as *const () as usize,
         mayon_rt::breakpoint as *const () as usize,
+        mayon_rt::math_sin as *const () as usize,
+        mayon_rt::math_cos as *const () as usize,
+        mayon_rt::math_tan as *const () as usize,
+        mayon_rt::math_sqrt as *const () as usize,
+        mayon_rt::math_pow as *const () as usize,
+        mayon_rt::math_log as *const () as usize,
+        mayon_rt::math_log10 as *const () as usize,
+        mayon_rt::math_exp as *const () as usize,
+        mayon_rt::math_floor as *const () as usize,
+        mayon_rt::math_ceil as *const () as usize,
+        mayon_rt::math_round as *const () as usize,
+        mayon_rt::math_fabs as *const () as usize,
+        mayon_rt::math_pi as *const () as usize,
+        mayon_rt::math_e as *const () as usize,
+        mayon_rt::re_is_match as *const () as usize,
+        mayon_rt::re_find as *const () as usize,
+        mayon_rt::re_replace as *const () as usize,
+        mayon_rt::re_split as *const () as usize,
+        mayon_rt::dt_now_utc as *const () as usize,
+        mayon_rt::dt_today as *const () as usize,
+        mayon_rt::dt_timestamp as *const () as usize,
+        mayon_rt::dt_from_timestamp as *const () as usize,
+        mayon_rt::log_set_level as *const () as usize,
+        mayon_rt::log_debug as *const () as usize,
+        mayon_rt::log_info as *const () as usize,
+        mayon_rt::log_warn as *const () as usize,
+        mayon_rt::log_error as *const () as usize,
+        mayon_rt::hash_sha256 as *const () as usize,
+        mayon_rt::hash_sha512 as *const () as usize,
+        mayon_rt::hash_hmac_sha256 as *const () as usize,
+        mayon_rt::secrets_token_hex as *const () as usize,
+        mayon_rt::secrets_randbelow as *const () as usize,
+        mayon_rt::b64_encode as *const () as usize,
+        mayon_rt::b64_decode as *const () as usize,
+        mayon_rt::b64_urlsafe_encode as *const () as usize,
+        mayon_rt::b64_urlsafe_decode as *const () as usize,
+        mayon_rt::url_quote as *const () as usize,
+        mayon_rt::url_unquote as *const () as usize,
+        mayon_rt::csv_parse_row as *const () as usize,
+        mayon_rt::csv_format_row as *const () as usize,
+        mayon_rt::zlib_compress_b64 as *const () as usize,
+        mayon_rt::zlib_decompress_b64 as *const () as usize,
+        mayon_rt::uuid_v4 as *const () as usize,
+        mayon_rt::uuid_v7 as *const () as usize,
+        mayon_rt::subproc_run_stdout as *const () as usize,
+        mayon_rt::subproc_run_status as *const () as usize,
+        mayon_rt::test_assert_true as *const () as usize,
+        mayon_rt::test_assert_eq_int as *const () as usize,
+        mayon_rt::test_assert_eq_str as *const () as usize,
+        mayon_rt::test_summary as *const () as usize,
+        mayon_rt::sqlite_open as *const () as usize,
+        mayon_rt::sqlite_execute as *const () as usize,
+        mayon_rt::sqlite_query_int as *const () as usize,
+        mayon_rt::sqlite_query_str as *const () as usize,
+        mayon_rt::sqlite_close as *const () as usize,
     ];
     std::hint::black_box(_keep);
     let ret = unsafe { __mayon_main() };
@@ -871,10 +968,11 @@ fn main() {
                 .arg("--crate-name")
                 .arg("mayon_app")
                 .arg("-o")
-                .arg(&out_file)
-                .arg("-L")
-                .arg(format!("dependency={}", deps_dir.display()))
-                .arg("--extern")
+                .arg(&out_file);
+            for dir in collect_cargo_dep_dirs(&deps_dir) {
+                cmd.arg("-L").arg(format!("dependency={}", dir.display()));
+            }
+            cmd.arg("--extern")
                 .arg(format!("mayon_rt={}", rlib_path.display()))
                 .arg("-C")
                 .arg(format!("link-arg={}", obj_path.display()));
