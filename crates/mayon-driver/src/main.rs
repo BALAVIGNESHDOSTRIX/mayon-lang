@@ -174,7 +174,27 @@ fn try_direct_system_link(
         }
         cmd.arg(staticlib);
         if cfg!(windows) {
-            cmd.args(["-lws2_32", "-luserenv", "-lbcrypt", "-lntdll", "-ladvapi32", "-lsynchronization"]);
+            cmd.args([
+                "-lws2_32",
+                "-luserenv",
+                "-lbcrypt",
+                "-lntdll",
+                "-ladvapi32",
+                "-lsynchronization",
+            ]);
+            if cfg!(target_env = "msvc") && *linker == "clang" {
+                cmd.args([
+                    "-lmsvcrt",
+                    "-lucrt",
+                    "-lvcruntime",
+                    "-Xlinker",
+                    "/NODEFAULTLIB:libcmt",
+                    "-Xlinker",
+                    "/NODEFAULTLIB:libucrt",
+                    "-Xlinker",
+                    "/NODEFAULTLIB:libvcruntime",
+                ]);
+            }
         } else {
             cmd.args(["-lpthread", "-ldl", "-lm"]);
         }
