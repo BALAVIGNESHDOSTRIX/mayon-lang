@@ -1,0 +1,36 @@
+# Multi-Core CPU Parallelism Benchmark: Sequential vs. `async def` + `await`
+
+def work_sync(seed: int) -> int:
+    let mut acc = 0
+    for i in 0..40000000:
+        acc = (acc + (i * seed) % 97) % 1000000007
+    return acc
+
+
+async def work_async(seed: int) -> int:
+    let mut acc = 0
+    for i in 0..40000000:
+        acc = (acc + (i * seed) % 97) % 1000000007
+    return acc
+
+
+def main() -> int:
+    # 1. Sequential execution (1 CPU core)
+    let t_seq0 = time_now_ms()
+    let seq_sum = work_sync(1) + work_sync(2) + work_sync(3) + work_sync(4)
+    let seq_ms = time_now_ms() - t_seq0
+
+    # 2. Parallel `async def` + `await` execution (multi-core worker pool)
+    let t_par0 = time_now_ms()
+    let t1 = work_async(1)
+    let t2 = work_async(2)
+    let t3 = work_async(3)
+    let t4 = work_async(4)
+    let par_sum = (await t1) + (await t2) + (await t3) + (await t4)
+    let par_ms = time_now_ms() - t_par0
+
+    print_int(seq_sum)
+    print_int(par_sum)
+    print_int(seq_ms)
+    print_int(par_ms)
+    return 0

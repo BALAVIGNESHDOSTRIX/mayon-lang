@@ -338,6 +338,10 @@ fn write_ty(buf: &mut Vec<u8>, ty: &Ty) {
             write_ty(buf, ok);
             write_ty(buf, err);
         }
+        Ty::Task(inner) => {
+            write_u8(buf, 11);
+            write_ty(buf, inner);
+        }
         Ty::Void => write_u8(buf, 10),
     }
 }
@@ -445,12 +449,14 @@ fn write_stmt(buf: &mut Vec<u8>, stmt: &TypedStmt) -> Result<(), MvmError> {
             write_bool(buf, *bounds_checked);
             write_span(buf, *span);
         }
-        TypedStmt::Break(span) => {
+        TypedStmt::Break(label, span) => {
             write_u8(buf, 4);
+            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
             write_span(buf, *span);
         }
-        TypedStmt::Continue(span) => {
+        TypedStmt::Continue(label, span) => {
             write_u8(buf, 5);
+            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
             write_span(buf, *span);
         }
         TypedStmt::Return { value, span } => {
@@ -470,8 +476,14 @@ fn write_stmt(buf: &mut Vec<u8>, stmt: &TypedStmt) -> Result<(), MvmError> {
             write_vec(buf, else_body, write_stmt)?;
             write_span(buf, *span);
         }
-        TypedStmt::While { cond, body, span } => {
+        TypedStmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => {
             write_u8(buf, 8);
+            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
             write_expr(buf, cond)?;
             write_vec(buf, body, write_stmt)?;
             write_span(buf, *span);
@@ -590,6 +602,15 @@ fn write_expr(buf: &mut Vec<u8>, expr: &TypedExpr) -> Result<(), MvmError> {
             write_u8(buf, 15);
             write_str(buf, name)?;
         }
+        TypedExprKind::AsyncCall { callee, args } => {
+            write_u8(buf, 16);
+            write_str(buf, callee)?;
+            write_vec(buf, args, write_expr)?;
+        }
+        TypedExprKind::Await(inner) => {
+            write_u8(buf, 17);
+            write_expr(buf, inner)?;
+        }
     }
     write_ty(buf, &expr.ty);
     write_span(buf, expr.span);
@@ -617,6 +638,7 @@ fn write_program(buf: &mut Vec<u8>, program: &TypedProgram) -> Result<(), MvmErr
     })?;
     write_vec(buf, &program.functions, |b, f| {
         write_bool(b, f.exported);
+        write_bool(b, f.is_async);
         write_str(b, &f.name)?;
         write_vec(b, &f.params, write_param)?;
         write_ty(b, &f.ret_type);
@@ -835,6 +857,7 @@ impl<'a> Reader<'a> {
                 Box::new(self.read_ty()?),
             )),
             10 => Ok(Ty::Void),
+            11 => Ok(Ty::Task(Box::new(self.read_ty()?))),
             other => Err(MvmError(format!(
                 "corrupted .mync bundle: invalid type tag {}",
                 other
@@ -917,8 +940,14 @@ impl<'a> Reader<'a> {
                 bounds_checked: self.read_bool()?,
                 span: self.read_span()?,
             }),
-            4 => Ok(TypedStmt::Break(self.read_span()?)),
-            5 => Ok(TypedStmt::Continue(self.read_span()?)),
+            4 => Ok(TypedStmt::Break(
+                self.read_opt(Self::read_str)?,
+                self.read_span()?,
+            )),
+            5 => Ok(TypedStmt::Continue(
+                self.read_opt(Self::read_str)?,
+                self.read_span()?,
+            )),
             6 => Ok(TypedStmt::Return {
                 value: self.read_opt(Self::read_expr)?,
                 span: self.read_span()?,
@@ -930,6 +959,7 @@ impl<'a> Reader<'a> {
                 span: self.read_span()?,
             }),
             8 => Ok(TypedStmt::While {
+                label: self.read_opt(Self::read_str)?,
                 cond: self.read_expr()?,
                 body: self.read_vec(Self::read_stmt)?,
                 span: self.read_span()?,
@@ -1004,6 +1034,11 @@ impl<'a> Reader<'a> {
                 expr: Box::new(self.read_expr()?),
             },
             15 => TypedExprKind::FuncAddr(self.read_str()?),
+            16 => TypedExprKind::AsyncCall {
+                callee: self.read_str()?,
+                args: self.read_vec(Self::read_expr)?,
+            },
+            17 => TypedExprKind::Await(Box::new(self.read_expr()?)),
             other => {
                 return Err(MvmError(format!(
                     "corrupted .mync bundle: invalid expression tag {}",
@@ -1039,6 +1074,7 @@ impl<'a> Reader<'a> {
 
         let functions = self.read_vec(|r| {
             let exported = r.read_bool()?;
+            let is_async = r.read_bool()?;
             let name = r.read_str()?;
             let params = r.read_vec(Self::read_param)?;
             let ret_type = r.read_ty()?;
@@ -1047,6 +1083,7 @@ impl<'a> Reader<'a> {
             let span = r.read_span()?;
             Ok(TypedFn {
                 exported,
+                is_async,
                 name,
                 params,
                 ret_type,

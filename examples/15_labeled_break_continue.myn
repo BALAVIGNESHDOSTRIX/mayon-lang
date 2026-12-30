@@ -1,0 +1,31 @@
+# 15. Labeled `break` and `continue` (Safe Structured Jump Out of Nested Loops)
+# Demonstrates `outer: for ...:`, `continue outer`, `break outer`, and `search: while ...:`.
+
+def main() -> int:
+    # 1. Nested `for` loops with `continue outer` and `break outer`
+    let mut sum = 0
+    outer: for i in range(5):
+        for j in range(5):
+            if j == 1 and i == 2:
+                # Skip the rest of outer iteration i=2 (advances i cleanly to 3!)
+                continue outer
+            if i == 4 and j == 2:
+                # Exit both loops immediately
+                break outer
+            sum += (i * 10) + j
+
+    # 2. Nested `while` loops with `break search`
+    let mut found = 0
+    let mut row = 0
+    search: while row < 5:
+        let mut col = 0
+        while col < 5:
+            if row * 5 + col == 17:
+                found = row * 10 + col
+                break search
+            col += 1
+        row += 1
+
+    print_int(sum)
+    print_int(found)
+    return 0

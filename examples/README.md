@@ -16,6 +16,10 @@ cargo run -p mayon-driver -- run examples/<file>.myn
 | [07_custom_types_struct.myn](file:///x:/BalaDev/pycompiler/examples/07_custom_types_struct.myn) | Custom `struct` instantiation & field access | `mayon run examples/07_custom_types_struct.myn` | Runs natively |
 | [08_opaque_export.myn](file:///x:/BalaDev/pycompiler/examples/08_opaque_export.myn) | `export def` + `.myni`/`.mylib` opaque build | `mayon build-lib examples/08_opaque_export.myn target/pkg` | Emits `.myni` + `.mylib` |
 | [09_dict.myn](file:///x:/BalaDev/pycompiler/examples/09_dict.myn) | `Dict[str, int]` (`dict_new`, `.set`, `.get`, `.has`) | `mayon run examples/09_dict.myn` | Runs natively |
+| [project_oop_fleet.myn](file:///x:/BalaDev/pycompiler/examples/project_oop_fleet.myn) | OOP Showcase: Encapsulation, Composition, Polymorphism (`enum` + `match`), Abstraction | `mayon run examples/project_oop_fleet.myn` | Runs natively |
+| [13_python_builtins.myn](file:///x:/BalaDev/pycompiler/examples/13_python_builtins.myn) | `range()`, `enumerate()`, `len()`, `abs()`, `min()`, `max()`, `sum()`, lazy `next()` | `mayon run examples/13_python_builtins.myn` | Runs natively |
+| [14_async_sync_pipeline.myn](file:///x:/BalaDev/pycompiler/examples/14_async_sync_pipeline.myn) | `async def` / `await` worker pool + `chan_*` + `mutex_*` + `atomic_*` | `mayon run examples/14_async_sync_pipeline.myn` | Runs natively |
+| [15_labeled_break_continue.myn](file:///x:/BalaDev/pycompiler/examples/15_labeled_break_continue.myn) | Labeled `break` & `continue` across nested `for` / `while` loops | `mayon run examples/15_labeled_break_continue.myn` | Runs natively |
 
 ## Features Not Yet in Codegen
 - **Class Inheritance:** Mayon intentionally uses `struct` composition + `interface`/`impl` (like Rust/Go) rather than class inheritance; `interface`/`impl` is designed in [01-language-spec.md](file:///x:/BalaDev/pycompiler/docs/01-language-spec.md) and not yet implemented in the parser/codegen.

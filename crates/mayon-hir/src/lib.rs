@@ -73,6 +73,7 @@ pub enum HirContract {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HirFn {
     pub exported: bool,
+    pub is_async: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<(String, Ownership, TypeExpr, Span)>,
@@ -108,8 +109,8 @@ pub enum HirStmt {
         value: HirExpr,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    Break(Option<String>, Span),
+    Continue(Option<String>, Span),
     Return {
         value: Option<HirExpr>,
         span: Span,
@@ -121,6 +122,7 @@ pub enum HirStmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: HirExpr,
         body: Vec<HirStmt>,
         span: Span,
@@ -178,6 +180,10 @@ pub enum HirExpr {
         span: Span,
     },
     Try {
+        expr: Box<HirExpr>,
+        span: Span,
+    },
+    Await {
         expr: Box<HirExpr>,
         span: Span,
     },
@@ -272,6 +278,7 @@ fn lower_struct(s: &StructDef) -> HirStruct {
 fn lower_fn(f: &FnDef) -> HirFn {
     HirFn {
         exported: f.exported,
+        is_async: f.is_async,
         name: f.name.clone(),
         type_params: f.type_params.clone(),
         params: f
@@ -426,8 +433,8 @@ fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
                 span: *span,
             });
         }
-        Stmt::Break(span) => out.push(HirStmt::Break(*span)),
-        Stmt::Continue(span) => out.push(HirStmt::Continue(*span)),
+        Stmt::Break(label, span) => out.push(HirStmt::Break(label.clone(), *span)),
+        Stmt::Continue(label, span) => out.push(HirStmt::Continue(label.clone(), *span)),
         Stmt::Return { value, span } => {
             out.push(HirStmt::Return {
                 value: value.as_ref().map(lower_expr),
@@ -457,14 +464,21 @@ fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
                 span: *span,
             });
         }
-        Stmt::While { cond, body, span } => {
+        Stmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => {
             out.push(HirStmt::While {
+                label: label.clone(),
                 cond: lower_expr(cond),
                 body: lower_block(body),
                 span: *span,
             });
         }
         Stmt::ForRange {
+            label,
             var,
             start,
             end,
@@ -479,7 +493,7 @@ fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
                 span: *span,
             });
             let mut loop_body = lower_block(body);
-            replace_for_continue(&mut loop_body, var, *span);
+            replace_for_continue(&mut loop_body, var, label.as_deref(), *span, false);
             loop_body.push(HirStmt::Assign {
                 target: var.clone(),
                 value: HirExpr::Binary {
@@ -491,6 +505,7 @@ fn lower_stmt(stmt: &Stmt, out: &mut Vec<HirStmt>) {
                 span: *span,
             });
             out.push(HirStmt::While {
+                label: label.clone(),
                 cond: HirExpr::Binary {
                     op: BinOp::Lt,
                     lhs: Box::new(HirExpr::Var(var.clone(), *span)),
@@ -586,43 +601,65 @@ fn lower_expr(expr: &Expr) -> HirExpr {
             expr: Box::new(lower_expr(expr)),
             span: *span,
         },
+        Expr::Await { expr, span } => HirExpr::Await {
+            expr: Box::new(lower_expr(expr)),
+            span: *span,
+        },
     }
 }
 
-fn replace_for_continue(stmts: &mut Vec<HirStmt>, var: &str, span: Span) {
+fn replace_for_continue(
+    stmts: &mut Vec<HirStmt>,
+    var: &str,
+    for_label: Option<&str>,
+    span: Span,
+    in_nested_loop: bool,
+) {
     let mut i = 0;
     while i < stmts.len() {
         match &mut stmts[i] {
-            HirStmt::Continue(_) => {
-                let inc = HirStmt::Assign {
-                    target: var.to_string(),
-                    value: HirExpr::Binary {
-                        op: BinOp::Add,
-                        lhs: Box::new(HirExpr::Var(var.to_string(), span)),
-                        rhs: Box::new(HirExpr::Int(1, span)),
-                        span,
-                    },
-                    span,
+            HirStmt::Continue(lbl, _) => {
+                let matches = match (lbl.as_deref(), for_label) {
+                    (None, _) => !in_nested_loop,
+                    (Some(l), Some(fl)) => l == fl,
+                    (Some(_), None) => false,
                 };
-                stmts.insert(i, inc);
-                i += 2;
+                if matches {
+                    let inc = HirStmt::Assign {
+                        target: var.to_string(),
+                        value: HirExpr::Binary {
+                            op: BinOp::Add,
+                            lhs: Box::new(HirExpr::Var(var.to_string(), span)),
+                            rhs: Box::new(HirExpr::Int(1, span)),
+                            span,
+                        },
+                        span,
+                    };
+                    stmts.insert(i, inc);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             HirStmt::If {
                 then_body,
                 else_body,
                 ..
             } => {
-                replace_for_continue(then_body, var, span);
-                replace_for_continue(else_body, var, span);
+                replace_for_continue(then_body, var, for_label, span, in_nested_loop);
+                replace_for_continue(else_body, var, for_label, span, in_nested_loop);
                 i += 1;
             }
             HirStmt::Match { arms, .. } => {
                 for arm in arms {
-                    replace_for_continue(&mut arm.body, var, span);
+                    replace_for_continue(&mut arm.body, var, for_label, span, in_nested_loop);
                 }
                 i += 1;
             }
-            HirStmt::While { .. } => {
+            HirStmt::While { body, .. } => {
+                if for_label.is_some() {
+                    replace_for_continue(body, var, for_label, span, true);
+                }
                 i += 1;
             }
             _ => {

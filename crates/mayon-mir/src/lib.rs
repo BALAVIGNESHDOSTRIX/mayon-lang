@@ -165,7 +165,7 @@ struct MirBuilder<'a> {
     blocks: Vec<BasicBlock>,
     cur_bb: BlockId,
     scopes: Vec<Vec<LocalId>>,
-    loop_stack: Vec<(BlockId, BlockId, usize)>,
+    loop_stack: Vec<(Option<String>, BlockId, BlockId, usize)>,
 }
 
 impl<'a> MirBuilder<'a> {
@@ -275,9 +275,19 @@ impl<'a> MirBuilder<'a> {
                     .collect();
                 MirRvalue::StructInit(ops)
             }
-            TypedExprKind::Try { expr: inner } => {
+            TypedExprKind::Try { expr: inner } | TypedExprKind::Await(inner) => {
                 let op = self.lower_operand(inner, Ownership::Ref);
                 MirRvalue::Use(op)
+            }
+            TypedExprKind::AsyncCall { callee, args } => {
+                let ops = args
+                    .iter()
+                    .map(|a| self.lower_operand(a, Ownership::Own))
+                    .collect();
+                MirRvalue::Call {
+                    callee: callee.clone(),
+                    args: ops,
+                }
             }
             TypedExprKind::Index { target, index, .. } => {
                 let t = self.lower_operand(target, Ownership::Ref);
@@ -439,15 +449,31 @@ impl<'a> MirBuilder<'a> {
                 self.terminate(Terminator::Return(op));
                 true
             }
-            TypedStmt::Break(span) => {
-                if let Some(&(_, exit_bb, depth)) = self.loop_stack.last() {
+            TypedStmt::Break(label, span) => {
+                let target = if let Some(lbl) = label {
+                    self.loop_stack
+                        .iter()
+                        .rfind(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .cloned()
+                } else {
+                    self.loop_stack.last().cloned()
+                };
+                if let Some((_, _, exit_bb, depth)) = target {
                     self.emit_scope_drops(depth, *span);
                     self.terminate(Terminator::Goto(exit_bb));
                 }
                 true
             }
-            TypedStmt::Continue(span) => {
-                if let Some(&(header_bb, _, depth)) = self.loop_stack.last() {
+            TypedStmt::Continue(label, span) => {
+                let target = if let Some(lbl) = label {
+                    self.loop_stack
+                        .iter()
+                        .rfind(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .cloned()
+                } else {
+                    self.loop_stack.last().cloned()
+                };
+                if let Some((_, header_bb, _, depth)) = target {
                     self.emit_scope_drops(depth, *span);
                     self.terminate(Terminator::Goto(header_bb));
                 }
@@ -492,7 +518,12 @@ impl<'a> MirBuilder<'a> {
                 self.cur_bb = merge_bb;
                 then_term && else_term
             }
-            TypedStmt::While { cond, body, span } => {
+            TypedStmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => {
                 let header_bb = self.new_block();
                 let body_bb = self.new_block();
                 let exit_bb = self.new_block();
@@ -507,7 +538,8 @@ impl<'a> MirBuilder<'a> {
                 });
 
                 self.cur_bb = body_bb;
-                self.loop_stack.push((header_bb, exit_bb, self.scopes.len()));
+                self.loop_stack
+                    .push((label.clone(), header_bb, exit_bb, self.scopes.len()));
                 self.scopes.push(Vec::new());
                 let body_term = self.lower_stmts(body);
                 if !body_term {

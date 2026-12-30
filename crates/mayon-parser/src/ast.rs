@@ -67,6 +67,7 @@ pub enum Contract {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDef {
     pub exported: bool,
+    pub is_async: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub params: Vec<Param>,
@@ -155,8 +156,8 @@ pub enum Stmt {
         value: Expr,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    Break(Option<String>, Span),
+    Continue(Option<String>, Span),
     Return {
         value: Option<Expr>,
         span: Span,
@@ -169,11 +170,13 @@ pub enum Stmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: Expr,
         body: Vec<Stmt>,
         span: Span,
     },
     ForRange {
+        label: Option<String>,
         var: String,
         start: Expr,
         end: Expr,
@@ -260,6 +263,10 @@ pub enum Expr {
         expr: Box<Expr>,
         span: Span,
     },
+    Await {
+        expr: Box<Expr>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -278,7 +285,8 @@ impl Expr {
             | Expr::Unary { span, .. }
             | Expr::Binary { span, .. }
             | Expr::Call { span, .. }
-            | Expr::Try { span, .. } => *span,
+            | Expr::Try { span, .. }
+            | Expr::Await { span, .. } => *span,
         }
     }
 }

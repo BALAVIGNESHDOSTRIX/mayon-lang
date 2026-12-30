@@ -1,6 +1,7 @@
 /target/
 /docs/
 /miscellenous/
+/git_builds/
 *.mylib
 *.myni
 *.mync

@@ -2,3 +2,6 @@
 name = "mayon-migrate"
 version.workspace = true
 edition.workspace = true
+
+[dependencies]
+rustpython-parser = "0.4"

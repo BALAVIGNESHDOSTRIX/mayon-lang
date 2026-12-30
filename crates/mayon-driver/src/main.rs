@@ -321,12 +321,14 @@ fn compile_frontend(
     (typed, warnings, vreport, hir.imports)
 }
 
-fn run_mync_file(path: &str, release_override: Option<bool>) {
+fn run_mync_file(path: &str, release_override: Option<bool>, verbose: bool) {
     let ret = mayon_mvm::run_file(Path::new(path), release_override).unwrap_or_else(|e| {
         eprintln!("mvm error in '{}': {}", path, e);
         process::exit(1);
     });
-    println!("main() returned: {}", ret);
+    if verbose {
+        println!("main() returned: {}", ret);
+    }
 }
 
 fn inspect_mync_file(path: &str) {
@@ -358,9 +360,9 @@ fn inspect_mync_file(path: &str) {
     }
 }
 
-fn run_file(path: &str, release: bool) {
+fn run_file(path: &str, release: bool, verbose: bool) {
     if path.ends_with(".mync") {
-        run_mync_file(path, if release { Some(true) } else { None });
+        run_mync_file(path, if release { Some(true) } else { None }, verbose);
         return;
     }
     let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
@@ -371,11 +373,18 @@ fn run_file(path: &str, release: bool) {
         eprintln!("codegen/runtime error in '{}': {}", path, e);
         process::exit(1);
     });
-    println!("main() returned: {}", ret);
+    if verbose {
+        println!("main() returned: {}", ret);
+    }
 }
 
 fn main() {
-    let args: Vec<String> = env::args().collect();
+    let raw_args: Vec<String> = env::args().collect();
+    let verbose = raw_args.iter().any(|a| a == "--verbose" || a == "-v");
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| a != "--verbose" && a != "-v")
+        .collect();
     if args.len() < 2 {
         repl::run_repl();
         return;
@@ -445,7 +454,9 @@ fn main() {
                     eprintln!("debugger error in '{}': {}", path, e);
                     process::exit(1);
                 });
-            println!("main() returned: {}", ret);
+            if verbose {
+                println!("main() returned: {}", ret);
+            }
         }
         "lex" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -541,7 +552,7 @@ fn main() {
                 eprintln!("error: missing <file.myn|file.mync> argument");
                 process::exit(1);
             });
-            run_file(path, release);
+            run_file(path, release, verbose);
         }
         "inspect" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -815,7 +826,9 @@ fn main() {
     std::hint::black_box(_keep);
     let ret = unsafe { __mayon_main() };
     mayon_rt::__mayon_rt_cleanup();
-    println!("main() returned: {}", ret);
+    if std::env::var("MAYON_VERBOSE").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+        println!("main() returned: {}", ret);
+    }
 }
 "#;
             fs::write(&entry_path, entry_src).unwrap_or_else(|e| {
@@ -954,7 +967,7 @@ fn main() {
         }
         other => {
             if other.ends_with(".myn") || other.ends_with(".mync") {
-                run_file(other, false);
+                run_file(other, false, verbose);
             } else {
                 eprintln!("error: unknown command '{}'", other);
                 print_usage();

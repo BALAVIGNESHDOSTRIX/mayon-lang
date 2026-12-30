@@ -79,6 +79,10 @@ fn hash_ty<H: Hasher>(ty: &Ty, h: &mut H) {
             hash_ty(ok, h);
             hash_ty(err, h);
         }
+        Ty::Task(inner) => {
+            11u8.hash(h);
+            hash_ty(inner, h);
+        }
         Ty::Void => 7u8.hash(h),
     }
 }
@@ -164,9 +168,17 @@ fn hash_expr<H: Hasher>(expr: &TypedExpr, h: &mut H) {
                 hash_expr(a, h);
             }
         }
-        TypedExprKind::Try { expr } => {
+        TypedExprKind::Try { expr } | TypedExprKind::Await(expr) => {
             15u8.hash(h);
             hash_expr(expr, h);
+        }
+        TypedExprKind::AsyncCall { callee, args } => {
+            16u8.hash(h);
+            callee.hash(h);
+            args.len().hash(h);
+            for a in args {
+                hash_expr(a, h);
+            }
         }
         TypedExprKind::FieldAccess {
             target,
@@ -279,8 +291,14 @@ fn hash_stmt<H: Hasher>(stmt: &TypedStmt, h: &mut H) {
             hash_expr(index, h);
             hash_expr(value, h);
         }
-        TypedStmt::Break(_) => 8u8.hash(h),
-        TypedStmt::Continue(_) => 9u8.hash(h),
+        TypedStmt::Break(label, _) => {
+            8u8.hash(h);
+            label.hash(h);
+        }
+        TypedStmt::Continue(label, _) => {
+            9u8.hash(h);
+            label.hash(h);
+        }
         TypedStmt::Match {
             scrutinee, arms, ..
         } => {
@@ -464,7 +482,7 @@ fn stmt_safe_for_bounds(stmt: &TypedStmt, idx_var: &str, list_var: &str) -> bool
                     .iter()
                     .all(|a| is_safe_bounded_loop(&a.body, idx_var, list_var))
         }
-        TypedStmt::Break(_) | TypedStmt::Continue(_) => true,
+        TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => true,
     }
 }
 
@@ -490,7 +508,12 @@ fn expr_safe_for_bounds(expr: &TypedExpr, list_var: &str) -> bool {
         TypedExprKind::StructInit { args, .. } | TypedExprKind::EnumInit { args, .. } => {
             args.iter().all(|a| expr_safe_for_bounds(a, list_var))
         }
-        TypedExprKind::Try { expr: inner } => expr_safe_for_bounds(inner, list_var),
+        TypedExprKind::Try { expr: inner } | TypedExprKind::Await(inner) => {
+            expr_safe_for_bounds(inner, list_var)
+        }
+        TypedExprKind::AsyncCall { args, .. } => {
+            args.iter().all(|a| expr_safe_for_bounds(a, list_var))
+        }
         TypedExprKind::FieldAccess { target, .. } => expr_safe_for_bounds(target, list_var),
         TypedExprKind::Unary { expr: inner, .. } => expr_safe_for_bounds(inner, list_var),
         TypedExprKind::Binary { lhs, rhs, .. } => {
@@ -677,7 +700,7 @@ fn verify_stmts(
                     )?;
                 }
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+            TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => {}
         }
     }
     Ok(())
@@ -760,7 +783,15 @@ fn verify_expr(
             }
             Ok(())
         }
-        TypedExprKind::Try { expr: inner } => verify_expr(inner, fns, bounded_loop, report),
+        TypedExprKind::Try { expr: inner } | TypedExprKind::Await(inner) => {
+            verify_expr(inner, fns, bounded_loop, report)
+        }
+        TypedExprKind::AsyncCall { args, .. } => {
+            for a in args.iter_mut() {
+                verify_expr(a, fns, bounded_loop, report)?;
+            }
+            Ok(())
+        }
         TypedExprKind::FieldAccess { target, .. } => {
             verify_expr(target, fns, bounded_loop, report)
         }

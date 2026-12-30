@@ -1,0 +1,30 @@
+def foreach_checksum(nums: ref List[int], passes: int) -> int:
+    let mut acc = 0
+    for _p in range(passes):
+        for x in nums:
+            acc = (acc + x * 3 + 1) % 1000000007
+    return acc
+
+
+def nested_foreach_sum(a: ref List[int], b: ref List[int]) -> int:
+    let mut total = 0
+    for x in a:
+        for y in b:
+            total += x * y
+    return total
+
+
+def main() -> int:
+    let t0 = time_now_ms()
+    let nums = [17]
+    for i in range(1, 500000):
+        nums.push((i * 13 + 7) % 1000)
+
+    let c = foreach_checksum(nums, 20)
+    let n = nested_foreach_sum([1, 2, 3], [10, 20, 30])
+    let elapsed = time_now_ms() - t0
+
+    print_int(c)
+    print_int(n)
+    print_int(elapsed)
+    return 0

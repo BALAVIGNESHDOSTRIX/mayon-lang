@@ -1,0 +1,41 @@
+# lowered natively via mayon-rt: os
+# lowered natively via mayon-rt: pathlib.Path
+# lowered natively via mayon-rt: time
+
+def count_prime_checksum(limit: int) -> int:
+    let mut checksum = 0
+    for n in 2..limit:
+        let mut is_prime = 1
+        let mut d = 2
+        while (d * d) <= n:
+            if (n % d) == 0:
+                is_prime = 0
+                break
+            d += 1
+        if is_prime == 1:
+            checksum += n
+    return checksum
+
+def heavy_mix_checksum(rounds: int) -> int:
+    let mut acc = 0
+    for i in 0..rounds:
+        acc = (((acc * 31) + (i % 97)) % 1000000007)
+    return acc
+
+def main() -> int:
+    let t0 = time_now_ms()
+    let prime_sum = count_prime_checksum(250000)
+    let mix_sum = heavy_mix_checksum(5000000)
+    let total = (prime_sum + mix_sum)
+    let tmp_path = "target/bench_heavy_migrate_tmp.txt"
+    fs_write(tmp_path, "heavy-bench-ok")
+    if fs_exists("target/bench_heavy_migrate_tmp.txt"):
+        let status = fs_read(tmp_path)
+        print_str(status)
+    let env_os = env_get("OS")
+    print_str(env_os)
+    fs_remove(tmp_path)
+    let elapsed = (time_now_ms() - t0)
+    print_int(total)
+    print_int(elapsed)
+    return 0

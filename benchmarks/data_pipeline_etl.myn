@@ -1,0 +1,79 @@
+# lowered natively via mayon-rt: os
+# lowered natively via mayon-rt: pathlib.Path
+# lowered natively via mayon-rt: time
+
+def compute_net_amount(gross: int, region: int) -> int:
+    let mut discounted = gross
+    if gross >= 5000:
+        discounted = ((gross * 90) / 100)
+    elif gross >= 2000:
+        discounted = ((gross * 95) / 100)
+    if region == 0:
+        return (discounted + 15)
+    elif region == 1:
+        return (discounted + 25)
+    elif region == 2:
+        return (discounted + 10)
+    return (discounted + 30)
+
+def run_etl_pipeline(num_rows: int) -> int:
+    let amounts = [0]
+    let regions = [0]
+    let risk_scores = [0]
+    let statuses = [0]
+    amounts[0] = 1200
+    regions[0] = 0
+    risk_scores[0] = 10
+    statuses[0] = 1
+    for i in 1..num_rows:
+        let amt = (100 + (((i * 73) + 19) % 7500))
+        let reg = (((i * 3) + 1) % 4)
+        let risk = (((i * 17) + 5) % 100)
+        let mut status = 1
+        if (i % 13) == 0:
+            status = 0
+        amounts.push(amt)
+        regions.push(reg)
+        risk_scores.push(risk)
+        statuses.push(status)
+    let region_totals = [0, 0, 0, 0]
+    let mut valid_orders = 0
+    let mut fraud_alerts = 0
+    let mut total_net_revenue = 0
+    let n = amounts.len()
+    for i in 0..n:
+        if statuses[i] == 0:
+            continue
+        let net = compute_net_amount(amounts[i], regions[i])
+        let r = regions[i]
+        region_totals[r] = (region_totals[r] + net)
+        total_net_revenue += net
+        valid_orders += 1
+        if i >= 4:
+            let win_sum = ((((amounts[(i - 4)] + amounts[(i - 3)]) + amounts[(i - 2)]) + amounts[(i - 1)]) + amounts[i])
+            let win_avg = (win_sum / 5)
+            if (amounts[i] > (win_avg * 2) and risk_scores[i] >= 75):
+                fraud_alerts += 1
+    print_int(valid_orders)
+    print_int(fraud_alerts)
+    print_int(region_totals[0])
+    print_int(region_totals[1])
+    print_int(region_totals[2])
+    print_int(region_totals[3])
+    return total_net_revenue
+
+def main() -> int:
+    let t0 = time_now_ms()
+    let total_revenue = run_etl_pipeline(500000)
+    let status_file = "target/etl_pipeline_status.txt"
+    fs_write(status_file, "ETL_OK:500000_ROWS")
+    if fs_exists("target/etl_pipeline_status.txt"):
+        let persisted = fs_read(status_file)
+        print_str(persisted)
+    let env_os = env_get("OS")
+    print_str(env_os)
+    fs_remove(status_file)
+    let elapsed = (time_now_ms() - t0)
+    print_int(total_revenue)
+    print_int(elapsed)
+    return 0

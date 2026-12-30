@@ -108,7 +108,11 @@ impl<'a> Parser<'a> {
             };
             match self.peek_kind() {
                 TokenKind::Const => items.push(Item::Const(self.parse_const_def(exported)?)),
-                TokenKind::Def => items.push(Item::Function(self.parse_fn_def(exported)?)),
+                TokenKind::Async => {
+                    self.advance();
+                    items.push(Item::Function(self.parse_fn_def(exported, true)?));
+                }
+                TokenKind::Def => items.push(Item::Function(self.parse_fn_def(exported, false)?)),
                 TokenKind::Struct => items.push(Item::Struct(self.parse_struct_def()?)),
                 TokenKind::Enum => items.push(Item::Enum(self.parse_enum_def()?)),
                 TokenKind::Impl if !exported => items.push(self.parse_impl_block()?),
@@ -128,7 +132,7 @@ impl<'a> Parser<'a> {
         Ok(Program { items })
     }
 
-    fn parse_fn_def(&mut self, exported: bool) -> Result<FnDef, ParseError> {
+    fn parse_fn_def(&mut self, exported: bool, is_async: bool) -> Result<FnDef, ParseError> {
         let start = self.expect(&TokenKind::Def, "expected `def`")?;
         let (name, _) = self.expect_ident("expected function name")?;
         let mut type_params = Vec::new();
@@ -204,6 +208,7 @@ impl<'a> Parser<'a> {
 
         Ok(FnDef {
             exported,
+            is_async,
             name,
             type_params,
             params,
@@ -356,7 +361,7 @@ impl<'a> Parser<'a> {
             if matches!(self.peek_kind(), TokenKind::Dedent | TokenKind::Eof) {
                 break;
             }
-            methods.push(self.parse_fn_def(false)?);
+            methods.push(self.parse_fn_def(false, false)?);
         }
         self.expect(&TokenKind::Dedent, "expected dedent after impl body")?;
         Ok(Item::Impl {
@@ -474,18 +479,50 @@ impl<'a> Parser<'a> {
             TokenKind::Let => self.parse_let(),
             TokenKind::Return => self.parse_return(),
             TokenKind::If => self.parse_if(),
-            TokenKind::While => self.parse_while(),
-            TokenKind::For => self.parse_for_range(),
+            TokenKind::While => self.parse_while(None),
+            TokenKind::For => self.parse_for_range(None),
             TokenKind::Match => self.parse_match_stmt(),
+            TokenKind::Ident(lbl)
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Colon)
+                ) && matches!(
+                    self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                    Some(TokenKind::For) | Some(TokenKind::While)
+                ) =>
+            {
+                let label = Some(lbl.clone());
+                self.advance(); // Ident
+                self.advance(); // Colon
+                match self.peek_kind() {
+                    TokenKind::While => self.parse_while(label),
+                    TokenKind::For => self.parse_for_range(label),
+                    _ => unreachable!(),
+                }
+            }
             TokenKind::Break => {
                 self.advance();
+                let label = if let TokenKind::Ident(lbl) = self.peek_kind() {
+                    let s = lbl.clone();
+                    self.advance();
+                    Some(s)
+                } else {
+                    None
+                };
                 self.expect_stmt_end()?;
-                Ok(Stmt::Break(span))
+                Ok(Stmt::Break(label, span))
             }
             TokenKind::Continue => {
                 self.advance();
+                let label = if let TokenKind::Ident(lbl) = self.peek_kind() {
+                    let s = lbl.clone();
+                    self.advance();
+                    Some(s)
+                } else {
+                    None
+                };
                 self.expect_stmt_end()?;
-                Ok(Stmt::Continue(span))
+                Ok(Stmt::Continue(label, span))
             }
             TokenKind::Pass => {
                 self.advance();
@@ -748,24 +785,134 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_while(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_while(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::While, "expected `while`")?;
         let cond = self.parse_expr(0)?;
         self.expect(&TokenKind::Colon, "expected `:` after while condition")?;
         let body = self.parse_block()?;
-        Ok(Stmt::While { cond, body, span })
+        Ok(Stmt::While {
+            label,
+            cond,
+            body,
+            span,
+        })
     }
 
-    fn parse_for_range(&mut self) -> Result<Stmt, ParseError> {
+    fn parse_for_range(&mut self, label: Option<String>) -> Result<Stmt, ParseError> {
         let span = self.expect(&TokenKind::For, "expected `for`")?;
         let (var, _) = self.expect_ident("expected loop variable")?;
+
+        if matches!(self.peek_kind(), TokenKind::Comma) {
+            self.advance();
+            let (val_var, val_span) = self.expect_ident("expected value variable after `,`")?;
+            self.expect(&TokenKind::In, "expected `in`")?;
+            let iter_expr = self.parse_expr(0)?;
+            let collection = match iter_expr {
+                Expr::Call {
+                    callee,
+                    mut args,
+                    ..
+                } if callee == "enumerate" && args.len() == 1 => args.pop().unwrap(),
+                _ => {
+                    return Err(ParseError {
+                        message: "expected `enumerate(<collection>)` for two-variable `for` loop"
+                            .to_string(),
+                        span,
+                    })
+                }
+            };
+            self.expect(&TokenKind::Colon, "expected `:` after enumerate")?;
+            let mut body = self.parse_block()?;
+            let bind_val = Stmt::Let {
+                name: val_var,
+                mutable: false,
+                ty: None,
+                value: Expr::Index {
+                    target: Box::new(collection.clone()),
+                    index: Box::new(Expr::Var(var.clone(), val_span)),
+                    span: val_span,
+                },
+                span: val_span,
+            };
+            body.insert(0, bind_val);
+            let start = Expr::Int(0, span);
+            let end = Expr::MethodCall {
+                target: Box::new(collection),
+                method: "len".to_string(),
+                args: Vec::new(),
+                span,
+            };
+            return Ok(Stmt::ForRange {
+                label,
+                var,
+                start,
+                end,
+                body,
+                span,
+            });
+        }
+
         self.expect(&TokenKind::In, "expected `in`")?;
-        let start = self.parse_expr(0)?;
-        self.expect(&TokenKind::DotDot, "expected `..` in range")?;
-        let end = self.parse_expr(0)?;
+        let first_expr = self.parse_expr(0)?;
+        let (start, end) = if matches!(self.peek_kind(), TokenKind::DotDot) {
+            self.advance();
+            let end = self.parse_expr(0)?;
+            (first_expr, end)
+        } else {
+            match first_expr {
+                Expr::Call {
+                    callee,
+                    mut args,
+                    ..
+                } if callee == "range" && args.len() == 1 => {
+                    (Expr::Int(0, span), args.pop().unwrap())
+                }
+                Expr::Call {
+                    callee,
+                    mut args,
+                    ..
+                } if callee == "range" && args.len() == 2 => {
+                    let end = args.pop().unwrap();
+                    let start = args.pop().unwrap();
+                    (start, end)
+                }
+                collection => {
+                    self.expect(&TokenKind::Colon, "expected `:` after for-each collection")?;
+                    let mut body = self.parse_block()?;
+                    let idx_var = format!("__mayon_idx_{}", span.start);
+                    let bind_val = Stmt::Let {
+                        name: var,
+                        mutable: false,
+                        ty: None,
+                        value: Expr::Index {
+                            target: Box::new(collection.clone()),
+                            index: Box::new(Expr::Var(idx_var.clone(), span)),
+                            span,
+                        },
+                        span,
+                    };
+                    body.insert(0, bind_val);
+                    return Ok(Stmt::ForRange {
+                        label,
+                        var: idx_var,
+                        start: Expr::Int(0, span),
+                        end: Expr::MethodCall {
+                            target: Box::new(collection),
+                            method: "len".to_string(),
+                            args: Vec::new(),
+                            span,
+                        },
+                        body,
+                        span,
+                    });
+                }
+            }
+        };
+
         self.expect(&TokenKind::Colon, "expected `:` after for range")?;
         let body = self.parse_block()?;
         Ok(Stmt::ForRange {
+            label,
             var,
             start,
             end,
@@ -932,11 +1079,20 @@ impl<'a> Parser<'a> {
                         }
                     }
                     self.expect(&TokenKind::RParen, "expected `)` in call")?;
-                    Ok(Expr::Call {
-                        callee: name,
-                        args,
-                        span: tok.span,
-                    })
+                    if name == "len" && args.len() == 1 {
+                        Ok(Expr::MethodCall {
+                            target: Box::new(args.pop().unwrap()),
+                            method: "len".to_string(),
+                            args: Vec::new(),
+                            span: tok.span,
+                        })
+                    } else {
+                        Ok(Expr::Call {
+                            callee: name,
+                            args,
+                            span: tok.span,
+                        })
+                    }
                 } else {
                     Ok(Expr::Var(name, tok.span))
                 }
@@ -955,6 +1111,14 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_expr(13)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
+                    expr: Box::new(expr),
+                    span: tok.span,
+                })
+            }
+            TokenKind::Await => {
+                self.advance();
+                let expr = self.parse_expr(13)?;
+                Ok(Expr::Await {
                     expr: Box::new(expr),
                     span: tok.span,
                 })
@@ -1098,6 +1262,9 @@ fn fmt_fn(f: &FnDef, depth: usize, out: &mut String) {
     if f.exported {
         out.push_str("export ");
     }
+    if f.is_async {
+        out.push_str("async ");
+    }
     out.push_str(&format!("def {}", f.name));
     if !f.type_params.is_empty() {
         out.push('[');
@@ -1199,13 +1366,21 @@ fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
             fmt_expr(value, out);
             out.push('\n');
         }
-        Stmt::Break(_) => {
+        Stmt::Break(label, _) => {
             fmt_indent(depth, out);
-            out.push_str("break\n");
+            if let Some(l) = label {
+                out.push_str(&format!("break {}\n", l));
+            } else {
+                out.push_str("break\n");
+            }
         }
-        Stmt::Continue(_) => {
+        Stmt::Continue(label, _) => {
             fmt_indent(depth, out);
-            out.push_str("continue\n");
+            if let Some(l) = label {
+                out.push_str(&format!("continue {}\n", l));
+            } else {
+                out.push_str("continue\n");
+            }
         }
         Stmt::Pass(_) => {
             fmt_indent(depth, out);
@@ -1251,8 +1426,13 @@ fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
                 }
             }
         }
-        Stmt::While { cond, body, .. } => {
+        Stmt::While {
+            label, cond, body, ..
+        } => {
             fmt_indent(depth, out);
+            if let Some(l) = label {
+                out.push_str(&format!("{}: ", l));
+            }
             out.push_str("while ");
             fmt_expr(cond, out);
             out.push_str(":\n");
@@ -1261,6 +1441,7 @@ fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
             }
         }
         Stmt::ForRange {
+            label,
             var,
             start,
             end,
@@ -1268,6 +1449,9 @@ fn fmt_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
             ..
         } => {
             fmt_indent(depth, out);
+            if let Some(l) = label {
+                out.push_str(&format!("{}: ", l));
+            }
             out.push_str(&format!("for {} in ", var));
             fmt_expr(start, out);
             out.push_str("..");
@@ -1386,6 +1570,10 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
         Expr::Try { expr, .. } => {
             fmt_expr(expr, out);
             out.push('?');
+        }
+        Expr::Await { expr, .. } => {
+            out.push_str("await ");
+            fmt_expr(expr, out);
         }
     }
 }
@@ -1543,5 +1731,59 @@ def first[T](arr: ref List[T]) -> T:
         assert_eq!(formatted, "def add(a: int, b: int) -> int:\n    return a + b\n");
         let reparsed = parse(&tokenize(&formatted).unwrap()).unwrap();
         assert_eq!(prog.items.len(), reparsed.items.len());
+    }
+
+    #[test]
+    fn test_parse_range_enumerate_and_len() {
+        let src = "\
+def demo(xs: ref List[int]) -> int:
+    let mut s = 0
+    for i in range(5):
+        s += i
+    for j in range(1, 4):
+        s += j
+    for idx, val in enumerate(xs):
+        s += idx + val
+    return s + len(xs)
+";
+        let tokens = tokenize(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        match &prog.items[0] {
+            Item::Function(f) => {
+                assert_eq!(f.body.len(), 5);
+                assert!(matches!(f.body[1], Stmt::ForRange { .. }));
+                assert!(matches!(f.body[2], Stmt::ForRange { .. }));
+                assert!(matches!(f.body[3], Stmt::ForRange { .. }));
+            }
+            _ => panic!("expected function"),
+        }
+    }
+
+    #[test]
+    fn test_parse_for_each() {
+        let src = "\
+def sum_pairs(a: ref List[int], b: ref List[int]) -> int:
+    let mut s = 0
+    for x in a:
+        for y in b:
+            s += x + y
+    return s
+";
+        let tokens = tokenize(src).unwrap();
+        let prog = parse(&tokens).unwrap();
+        match &prog.items[0] {
+            Item::Function(f) => {
+                assert_eq!(f.body.len(), 3);
+                match &f.body[1] {
+                    Stmt::ForRange { var, body, .. } => {
+                        assert!(var.starts_with("__mayon_idx_"));
+                        assert!(matches!(body[0], Stmt::Let { .. }));
+                        assert!(matches!(body[1], Stmt::ForRange { .. }));
+                    }
+                    _ => panic!("expected ForRange"),
+                }
+            }
+            _ => panic!("expected function"),
+        }
     }
 }

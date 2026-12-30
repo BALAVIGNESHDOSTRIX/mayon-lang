@@ -177,4 +177,4 @@ Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](L
 
 - **Free:** Non-production, personal/educational, evaluation use, and commercial production use for organizations under **\$1,200,000 USD (approx. ₹10 Crore INR)** annual gross revenue (excluding competing hosted compiler/registry services).
 - **Commercial License (\$1,200,000+ USD / ₹10 Crore+ INR annual gross revenue):** **\$10,000 USD / year** — contact `balavignesh@infidos.com` or `crystelpheonix@gmail.com`.
-- **Change Date:** Converts to Apache-2.0 on **2030-12-23**.
+- **Change Date:** Converts to Apache-2.0 on **2041-12-23**.

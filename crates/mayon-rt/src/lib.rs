@@ -727,11 +727,27 @@ pub extern "C" fn __mayon_rt_cleanup() {
             }
         }
     }
+    let iter_ptrs: Vec<usize> = if let Ok(mut set) = tracked_range_iters().lock() {
+        set.drain().collect()
+    } else {
+        Vec::new()
+    };
+    for addr in iter_ptrs {
+        if addr != 0 {
+            unsafe {
+                drop(Box::from_raw(addr as *mut RangeIterObj));
+            }
+        }
+    }
 }
 
 #[no_mangle]
 pub extern "C" fn __mayon_print_exit(ret: i64) {
-    println!("main() returned: {}", ret);
+    if std::env::var("MAYON_VERBOSE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    {
+        println!("main() returned: {}", ret);
+    }
 }
 
 #[no_mangle]
@@ -1294,6 +1310,80 @@ pub extern "C" fn thread_join(handle: i64) -> i64 {
             0
         }
     }
+}
+
+type TaskCompletion = std::sync::Arc<(Mutex<Option<i64>>, std::sync::Condvar)>;
+
+struct PoolJob {
+    fn_addr: usize,
+    arg: i64,
+    completion: TaskCompletion,
+}
+
+fn task_pool_sender() -> &'static std::sync::mpsc::Sender<PoolJob> {
+    static POOL: OnceLock<std::sync::mpsc::Sender<PoolJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<PoolJob>();
+        let shared_rx = std::sync::Arc::new(Mutex::new(rx));
+        let num_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        for _ in 0..num_workers {
+            let rx_clone = std::sync::Arc::clone(&shared_rx);
+            std::thread::spawn(move || loop {
+                let job = {
+                    let guard = rx_clone.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.recv()
+                };
+                let Ok(job) = job else { break };
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(job.fn_addr) };
+                let res = f(job.arg);
+                let (lock, cvar) = &*job.completion;
+                let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+                *done = Some(res);
+                cvar.notify_one();
+            });
+        }
+        tx
+    })
+}
+
+/// Schedules an `async def` function on the multi-core worker pool and returns a `Task[T]` handle.
+#[no_mangle]
+pub extern "C" fn mayon_task_spawn(fn_ptr: i64, arg: i64) -> i64 {
+    if fn_ptr == 0 {
+        set_last_error("null function pointer in mayon_task_spawn");
+        return 0;
+    }
+    MULTITHREADED.store(true, Ordering::SeqCst);
+    let completion: TaskCompletion =
+        std::sync::Arc::new((Mutex::new(None), std::sync::Condvar::new()));
+    let job = PoolJob {
+        fn_addr: fn_ptr as usize,
+        arg,
+        completion: std::sync::Arc::clone(&completion),
+    };
+    if task_pool_sender().send(job).is_err() {
+        set_last_error("task pool shut down");
+        return 0;
+    }
+    Box::into_raw(Box::new(completion)) as i64
+}
+
+/// Awaits a `Task[T]` handle, returning its `i64` result and freeing the task handle.
+#[no_mangle]
+pub extern "C" fn mayon_task_await(handle: i64) -> i64 {
+    if handle == 0 {
+        set_last_error("null task handle in await");
+        return 0;
+    }
+    let completion = unsafe { Box::from_raw(handle as *mut TaskCompletion) };
+    let (lock, cvar) = &**completion;
+    let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while done.is_none() {
+        done = cvar.wait(done).unwrap_or_else(|e| e.into_inner());
+    }
+    done.unwrap_or(0)
 }
 
 /// Returns `true` (1) if the thread has finished executing without blocking.
@@ -3455,6 +3545,185 @@ pub extern "C" fn breakpoint() {
         1
     };
     dbg_pause_loop(cur_line, 1);
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_abs(x: i64) -> i64 {
+    x.wrapping_abs()
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_min(a: i64, b: i64) -> i64 {
+    a.min(b)
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_max(a: i64, b: i64) -> i64 {
+    a.max(b)
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_sum_list(list_handle: i64) -> i64 {
+    if list_handle == 0 {
+        return 0;
+    }
+    let list = unsafe { &*(list_handle as *const ListObj) };
+    list.data.with_read(|v| v.iter().copied().sum())
+}
+
+struct RangeIterObj {
+    current: i64,
+    stop: i64,
+    step: i64,
+}
+
+fn tracked_range_iters() -> &'static Mutex<HashSet<usize>> {
+    static TRACKED: OnceLock<Mutex<HashSet<usize>>> = OnceLock::new();
+    TRACKED.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_iter_range(start: i64, stop: i64, step: i64) -> i64 {
+    let s = if step == 0 { 1 } else { step };
+    let obj = Box::new(RangeIterObj {
+        current: start,
+        stop,
+        step: s,
+    });
+    let ptr = Box::into_raw(obj) as usize;
+    if let Ok(mut set) = tracked_range_iters().lock() {
+        set.insert(ptr);
+    }
+    ptr as i64
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_iter_has_next(handle: i64) -> i8 {
+    if handle == 0 {
+        return 0;
+    }
+    let it = unsafe { &*(handle as *const RangeIterObj) };
+    let has = if it.step > 0 {
+        it.current < it.stop
+    } else {
+        it.current > it.stop
+    };
+    if has { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_iter_next(handle: i64) -> i64 {
+    if handle == 0 {
+        return 0;
+    }
+    let it = unsafe { &mut *(handle as *mut RangeIterObj) };
+    let has = if it.step > 0 {
+        it.current < it.stop
+    } else {
+        it.current > it.stop
+    };
+    if !has {
+        return 0;
+    }
+    let val = it.current;
+    it.current = it.current.wrapping_add(it.step);
+    val
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_float_to_int(x: f64) -> i64 {
+    x as i64
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_bool_to_int(x: i8) -> i64 {
+    if x != 0 { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_str_to_int(s: i64) -> i64 {
+    if s == 0 {
+        set_last_error("null string in int()");
+        return 0;
+    }
+    let text = unsafe { CStr::from_ptr(s as *const c_char) }.to_string_lossy();
+    match text.trim().parse::<i64>() {
+        Ok(v) => {
+            clear_last_error();
+            v
+        }
+        Err(e) => {
+            set_last_error(format!("int() parse error: {}", e));
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_int_to_float(x: i64) -> f64 {
+    x as f64
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_bool_to_float(x: i8) -> f64 {
+    if x != 0 { 1.0 } else { 0.0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_str_to_float(s: i64) -> f64 {
+    if s == 0 {
+        set_last_error("null string in float()");
+        return 0.0;
+    }
+    let text = unsafe { CStr::from_ptr(s as *const c_char) }.to_string_lossy();
+    match text.trim().parse::<f64>() {
+        Ok(v) => {
+            clear_last_error();
+            v
+        }
+        Err(e) => {
+            set_last_error(format!("float() parse error: {}", e));
+            0.0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_int_to_str(x: i64) -> i64 {
+    let cstr = CString::new(x.to_string()).unwrap_or_else(|_| CString::new("0").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_float_to_str(x: f64) -> i64 {
+    let cstr = CString::new(x.to_string()).unwrap_or_else(|_| CString::new("0.0").unwrap());
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_bool_to_str(x: i8) -> i64 {
+    let s = if x != 0 { "true" } else { "false" };
+    let cstr = CString::new(s).unwrap();
+    alloc_tracked_cstring(cstr)
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_int_to_bool(x: i64) -> i8 {
+    if x != 0 { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_float_to_bool(x: f64) -> i8 {
+    if x != 0.0 && !x.is_nan() { 1 } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn mayon_str_to_bool(s: i64) -> i8 {
+    if s == 0 {
+        return 0;
+    }
+    let bytes = unsafe { CStr::from_ptr(s as *const c_char) }.to_bytes();
+    if !bytes.is_empty() { 1 } else { 0 }
 }
 
 #[cfg(test)]

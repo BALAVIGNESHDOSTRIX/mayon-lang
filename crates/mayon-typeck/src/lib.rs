@@ -19,6 +19,7 @@ pub enum Ty {
     Enum(usize),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
+    Task(Box<Ty>),
     Void,
 }
 
@@ -35,6 +36,7 @@ impl fmt::Display for Ty {
             Ty::Enum(id) => write!(f, "enum#{}", id),
             Ty::Option(inner) => write!(f, "Option[{}]", inner),
             Ty::Result(ok, err) => write!(f, "Result[{}, {}]", ok, err),
+            Ty::Task(inner) => write!(f, "Task[{}]", inner),
             Ty::Void => write!(f, "void"),
         }
     }
@@ -95,6 +97,7 @@ pub enum TypedContract {
 #[derive(Debug, Clone)]
 pub struct TypedFn {
     pub exported: bool,
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<(String, Ownership, Ty)>,
     pub ret_type: Ty,
@@ -149,8 +152,8 @@ pub enum TypedStmt {
         bounds_checked: bool,
         span: Span,
     },
-    Break(Span),
-    Continue(Span),
+    Break(Option<String>, Span),
+    Continue(Option<String>, Span),
     Return {
         value: Option<TypedExpr>,
         span: Span,
@@ -162,6 +165,7 @@ pub enum TypedStmt {
         span: Span,
     },
     While {
+        label: Option<String>,
         cond: TypedExpr,
         body: Vec<TypedStmt>,
         span: Span,
@@ -231,6 +235,11 @@ pub enum TypedExprKind {
     Try {
         expr: Box<TypedExpr>,
     },
+    AsyncCall {
+        callee: String,
+        args: Vec<TypedExpr>,
+    },
+    Await(Box<TypedExpr>),
     FuncAddr(String),
 }
 
@@ -391,6 +400,55 @@ pub fn check_with_imports(
         FnSig {
             params: vec![Ty::I64],
             ret: Ty::Void,
+        },
+    );
+    fns.insert(
+        "abs".to_string(),
+        FnSig {
+            params: vec![Ty::I64],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "min".to_string(),
+        FnSig {
+            params: vec![Ty::I64, Ty::I64],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "max".to_string(),
+        FnSig {
+            params: vec![Ty::I64, Ty::I64],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "sum".to_string(),
+        FnSig {
+            params: vec![Ty::List(Box::new(Ty::I64))],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "iter_range".to_string(),
+        FnSig {
+            params: vec![Ty::I64, Ty::I64, Ty::I64],
+            ret: Ty::I64,
+        },
+    );
+    fns.insert(
+        "iter_has_next".to_string(),
+        FnSig {
+            params: vec![Ty::I64],
+            ret: Ty::Bool,
+        },
+    );
+    fns.insert(
+        "next".to_string(),
+        FnSig {
+            params: vec![Ty::I64],
+            ret: Ty::I64,
         },
     );
     fns.insert(
@@ -817,12 +875,33 @@ pub fn check_with_imports(
     let mut generic_fns: HashMap<String, HirFn> = HashMap::new();
     let mut concrete_hir_fns: Vec<&HirFn> = Vec::new();
     let mut seen_fn_names: HashSet<String> = HashSet::new();
+    let mut async_fns: HashSet<String> = HashSet::new();
     for f in &hir.functions {
         if !seen_fn_names.insert(f.name.clone()) {
             return Err(TypeError {
                 message: format!("duplicate function definition '{}'", f.name),
                 span: f.span,
             });
+        }
+        if f.is_async {
+            if f.params.len() > 1 {
+                return Err(TypeError {
+                    message: format!("async def '{}' supports at most 1 parameter", f.name),
+                    span: f.span,
+                });
+            }
+            for (pname, own, _, pspan) in &f.params {
+                if *own == Ownership::MutRef {
+                    return Err(TypeError {
+                        message: format!(
+                            "async def '{}' parameter '{}' cannot be `mut ref` (prevents data races)",
+                            f.name, pname
+                        ),
+                        span: *pspan,
+                    });
+                }
+            }
+            async_fns.insert(f.name.clone());
         }
         if !f.type_params.is_empty() {
             generic_fns.insert(f.name.clone(), f.clone());
@@ -854,6 +933,7 @@ pub fn check_with_imports(
     };
     let ctx = CheckCtx {
         generic_fns: &generic_fns,
+        async_fns: &async_fns,
         struct_ids: &struct_ids,
         structs: &typed_structs,
         enum_ids: &enum_ids,
@@ -1000,6 +1080,7 @@ struct MonoState {
 
 struct CheckCtx<'a> {
     generic_fns: &'a HashMap<String, HirFn>,
+    async_fns: &'a HashSet<String>,
     struct_ids: &'a HashMap<String, usize>,
     structs: &'a [TypedStruct],
     enum_ids: &'a HashMap<String, usize>,
@@ -1146,6 +1227,10 @@ fn resolve_type(
             let err = resolve_type(&te.args[1], struct_ids, enum_ids)?;
             Ok(Ty::Result(Box::new(ok), Box::new(err)))
         }
+        "Task" if te.args.len() == 1 => {
+            let inner = resolve_type(&te.args[0], struct_ids, enum_ids)?;
+            Ok(Ty::Task(Box::new(inner)))
+        }
         other => {
             if let Some(&sid) = struct_ids.get(other) {
                 Ok(Ty::Struct(sid))
@@ -1215,10 +1300,11 @@ fn check_fn(f: &HirFn, ctx: &CheckCtx<'_>, mono: &mut MonoState) -> Result<Typed
         }
     }
 
-    let body = check_block(&f.body, &sig.ret, false, &mut scopes, ctx, mono)?;
+    let body = check_block(&f.body, &sig.ret, &[], &mut scopes, ctx, mono)?;
 
     Ok(TypedFn {
         exported: f.exported,
+        is_async: f.is_async,
         name: f.name.clone(),
         params: typed_params,
         ret_type: sig.ret,
@@ -1240,7 +1326,7 @@ fn lookup_var(scopes: &[HashMap<String, VarInfo>], name: &str) -> Option<VarInfo
 fn check_block(
     stmts: &[HirStmt],
     expected_ret: &Ty,
-    in_loop: bool,
+    loop_labels: &[Option<String>],
     scopes: &mut Vec<HashMap<String, VarInfo>>,
     ctx: &CheckCtx<'_>,
     mono: &mut MonoState,
@@ -1248,7 +1334,7 @@ fn check_block(
     scopes.push(HashMap::new());
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
-        out.push(check_stmt(s, expected_ret, in_loop, scopes, ctx, mono)?);
+        out.push(check_stmt(s, expected_ret, loop_labels, scopes, ctx, mono)?);
     }
     scopes.pop();
     Ok(out)
@@ -1257,7 +1343,7 @@ fn check_block(
 fn check_stmt(
     stmt: &HirStmt,
     expected_ret: &Ty,
-    in_loop: bool,
+    loop_labels: &[Option<String>],
     scopes: &mut Vec<HashMap<String, VarInfo>>,
     ctx: &CheckCtx<'_>,
     mono: &mut MonoState,
@@ -1438,23 +1524,37 @@ fn check_stmt(
                 span: *span,
             })
         }
-        HirStmt::Break(span) => {
-            if !in_loop {
+        HirStmt::Break(label, span) => {
+            if let Some(lbl) = label {
+                if !loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                    return Err(TypeError {
+                        message: format!("unknown loop label '{}' in `break`", lbl),
+                        span: *span,
+                    });
+                }
+            } else if loop_labels.is_empty() {
                 return Err(TypeError {
                     message: "`break` used outside of a loop".to_string(),
                     span: *span,
                 });
             }
-            Ok(TypedStmt::Break(*span))
+            Ok(TypedStmt::Break(label.clone(), *span))
         }
-        HirStmt::Continue(span) => {
-            if !in_loop {
+        HirStmt::Continue(label, span) => {
+            if let Some(lbl) = label {
+                if !loop_labels.iter().any(|l| l.as_deref() == Some(lbl.as_str())) {
+                    return Err(TypeError {
+                        message: format!("unknown loop label '{}' in `continue`", lbl),
+                        span: *span,
+                    });
+                }
+            } else if loop_labels.is_empty() {
                 return Err(TypeError {
                     message: "`continue` used outside of a loop".to_string(),
                     span: *span,
                 });
             }
-            Ok(TypedStmt::Continue(*span))
+            Ok(TypedStmt::Continue(label.clone(), *span))
         }
         HirStmt::Return { value, span } => {
             let typed_val = match value {
@@ -1506,8 +1606,8 @@ fn check_stmt(
                     span: tcond.span,
                 });
             }
-            let tthen = check_block(then_body, expected_ret, in_loop, scopes, ctx, mono)?;
-            let telse = check_block(else_body, expected_ret, in_loop, scopes, ctx, mono)?;
+            let tthen = check_block(then_body, expected_ret, loop_labels, scopes, ctx, mono)?;
+            let telse = check_block(else_body, expected_ret, loop_labels, scopes, ctx, mono)?;
             Ok(TypedStmt::If {
                 cond: tcond,
                 then_body: tthen,
@@ -1515,7 +1615,12 @@ fn check_stmt(
                 span: *span,
             })
         }
-        HirStmt::While { cond, body, span } => {
+        HirStmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => {
             let tcond = check_expr(cond, scopes, ctx, mono)?;
             if tcond.ty != Ty::Bool {
                 return Err(TypeError {
@@ -1523,8 +1628,11 @@ fn check_stmt(
                     span: tcond.span,
                 });
             }
-            let tbody = check_block(body, expected_ret, true, scopes, ctx, mono)?;
+            let mut next_labels = loop_labels.to_vec();
+            next_labels.push(label.clone());
+            let tbody = check_block(body, expected_ret, &next_labels, scopes, ctx, mono)?;
             Ok(TypedStmt::While {
+                label: label.clone(),
                 cond: tcond,
                 body: tbody,
                 span: *span,
@@ -1573,7 +1681,7 @@ fn check_stmt(
                         }
                     }
                 }
-                let tbody = check_block(&arm.body, expected_ret, in_loop, scopes, ctx, mono)?;
+                let tbody = check_block(&arm.body, expected_ret, loop_labels, scopes, ctx, mono)?;
                 scopes.pop();
                 tarms.push(TypedMatchArm {
                     pattern: tpat,
@@ -2482,7 +2590,68 @@ fn check_expr_with_expected(
                 }),
             }
         }
+        HirExpr::Await { expr, span } => {
+            let inner = check_expr_with_expected(expr, None, fn_ret, scopes, ctx, mono)?;
+            match inner.ty.clone() {
+                Ty::Task(ret_ty) => Ok(TypedExpr {
+                    kind: TypedExprKind::Await(Box::new(inner)),
+                    ty: *ret_ty,
+                    span: *span,
+                }),
+                other => Err(TypeError {
+                    message: format!("`await` requires Task[T], found {}", other),
+                    span: *span,
+                }),
+            }
+        }
         HirExpr::Call { callee, args, span } => {
+            if matches!(callee.as_str(), "int" | "float" | "str" | "bool") {
+                if args.len() != 1 {
+                    return Err(TypeError {
+                        message: format!("{}() expects 1 argument, got {}", callee, args.len()),
+                        span: *span,
+                    });
+                }
+                let targ = check_expr_with_expected(&args[0], None, fn_ret, scopes, ctx, mono)?;
+                let dst_ty = match callee.as_str() {
+                    "int" => Ty::I64,
+                    "float" => Ty::F64,
+                    "str" => Ty::Str,
+                    "bool" => Ty::Bool,
+                    _ => unreachable!(),
+                };
+                if targ.ty == dst_ty {
+                    return Ok(targ);
+                }
+                let helper = match (&targ.ty, &dst_ty) {
+                    (Ty::F64, Ty::I64) => "mayon_float_to_int",
+                    (Ty::Bool, Ty::I64) => "mayon_bool_to_int",
+                    (Ty::Str, Ty::I64) => "mayon_str_to_int",
+                    (Ty::I64, Ty::F64) => "mayon_int_to_float",
+                    (Ty::Bool, Ty::F64) => "mayon_bool_to_float",
+                    (Ty::Str, Ty::F64) => "mayon_str_to_float",
+                    (Ty::I64, Ty::Str) => "mayon_int_to_str",
+                    (Ty::F64, Ty::Str) => "mayon_float_to_str",
+                    (Ty::Bool, Ty::Str) => "mayon_bool_to_str",
+                    (Ty::I64, Ty::Bool) => "mayon_int_to_bool",
+                    (Ty::F64, Ty::Bool) => "mayon_float_to_bool",
+                    (Ty::Str, Ty::Bool) => "mayon_str_to_bool",
+                    _ => {
+                        return Err(TypeError {
+                            message: format!("cannot cast {} to {}", targ.ty, dst_ty),
+                            span: *span,
+                        });
+                    }
+                };
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::Call {
+                        callee: helper.to_string(),
+                        args: vec![targ],
+                    },
+                    ty: dst_ty,
+                    span: *span,
+                });
+            }
             if callee == "Some" {
                 if args.len() != 1 {
                     return Err(TypeError {
@@ -2769,6 +2938,16 @@ fn check_expr_with_expected(
                 }
                 targs.push(targ);
             }
+            if ctx.async_fns.contains(callee) {
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::AsyncCall {
+                        callee: callee.clone(),
+                        args: targs,
+                    },
+                    ty: Ty::Task(Box::new(sig.ret)),
+                    span: *span,
+                });
+            }
             Ok(TypedExpr {
                 kind: TypedExprKind::Call {
                     callee: callee.clone(),
@@ -2793,6 +2972,7 @@ fn mangle_ty(ty: &Ty) -> String {
         Ty::Enum(id) => format!("enum_{}", id),
         Ty::Option(inner) => format!("Option_{}", mangle_ty(inner)),
         Ty::Result(ok, err) => format!("Result_{}_{}", mangle_ty(ok), mangle_ty(err)),
+        Ty::Task(inner) => format!("Task_{}", mangle_ty(inner)),
         Ty::Void => "void".to_string(),
     }
 }
@@ -2952,6 +3132,11 @@ fn ty_to_type_expr(ty: &Ty, structs: &[TypedStruct], span: Span) -> TypeExpr {
             ],
             span,
         },
+        Ty::Task(inner) => TypeExpr {
+            name: "Task".to_string(),
+            args: vec![ty_to_type_expr(inner, structs, span)],
+            span,
+        },
         Ty::Void => TypeExpr {
             name: "void".to_string(),
             args: vec![],
@@ -3019,7 +3204,13 @@ fn substitute_stmt(
                 .collect(),
             span: *span,
         },
-        HirStmt::While { cond, body, span } => HirStmt::While {
+        HirStmt::While {
+            label,
+            cond,
+            body,
+            span,
+        } => HirStmt::While {
+            label: label.clone(),
             cond: cond.clone(),
             body: body
                 .iter()
@@ -3039,6 +3230,7 @@ fn substitute_fn(
 ) -> HirFn {
     HirFn {
         exported: false,
+        is_async: template.is_async,
         name: mangled_name.to_string(),
         type_params: vec![],
         params: template

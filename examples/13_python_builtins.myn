@@ -1,0 +1,54 @@
+# 13. Python-Style Iteration & Utility Builtins
+# Demonstrates range(), enumerate(), len(), abs(), min(), max(), sum(), and O(1)-memory lazy next().
+
+def main() -> int:
+    let nums = [10, 25, 40, 15]
+
+    # 1. range(n) and range(a, b) (zero-allocation native loops)
+    let mut r1 = 0
+    for i in range(5):
+        r1 += i
+
+    let mut r2 = 0
+    for j in range(2, 6):
+        r2 += j
+
+    # 2. enumerate(items) (zero-allocation indexed loop with bounds-check elimination)
+    let mut weighted_sum = 0
+    for idx, val in enumerate(nums):
+        weighted_sum += (idx + 1) * val
+
+    # 3. len(), abs(), min(), max(), sum()
+    let n = len(nums)
+    let a = abs(-42)
+    let lo = min(18, 7)
+    let hi = max(18, 7)
+    let total = sum(nums)
+
+    # 4. O(1)-memory lazy iterator via iter_range + iter_has_next + next()
+    let it = iter_range(10, 25, 5)
+    let mut lazy_sum = 0
+    while iter_has_next(it):
+        lazy_sum += next(it)
+
+    # 5. Type casting: int(), float(), str(), bool()
+    let c_int = int(3.9) + int("123") + int(true)
+    let c_flt = float(7) + float("2.5")
+    let c_str = str(42) + "-" + str(true)
+    let c_bool = bool(0)
+
+    print_int(r1)
+    print_int(r2)
+    print_int(weighted_sum)
+    print_int(n)
+    print_int(a)
+    print_int(lo)
+    print_int(hi)
+    print_int(total)
+    print_int(lazy_sum)
+    print_int(c_int)
+    print_float(c_flt)
+    print_str(c_str)
+    print_bool(c_bool)
+    print_bool(bool("hi"))
+    return 0

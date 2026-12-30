@@ -25,7 +25,8 @@ fn cl_type(ty: &Ty) -> Option<Type> {
         | Ty::Struct(_)
         | Ty::Enum(_)
         | Ty::Option(_)
-        | Ty::Result(_, _) => Some(types::I64),
+        | Ty::Result(_, _)
+        | Ty::Task(_) => Some(types::I64),
         Ty::F64 => Some(types::F64),
         Ty::Bool => Some(types::I8),
         Ty::Void => None,
@@ -150,6 +151,11 @@ fn format_expr(e: &TypedExpr) -> String {
             format!("{}({})", callee, a.join(", "))
         }
         TypedExprKind::FuncAddr(name) => name.clone(),
+        TypedExprKind::AsyncCall { callee, args } => {
+            let a: Vec<String> = args.iter().map(format_expr).collect();
+            format!("{}({})", callee, a.join(", "))
+        }
+        TypedExprKind::Await(inner) => format!("await {}", format_expr(inner)),
     }
 }
 
@@ -157,7 +163,7 @@ fn declare_runtime_imports<M: Module>(
     module: &mut M,
     func_ids: &mut HashMap<String, (FuncId, Ty)>,
 ) -> Result<(), String> {
-    let specs: [(&str, &[Type], Option<Type>, Ty); 166] = [
+    let specs: [(&str, &[Type], Option<Type>, Ty); 187] = [
         ("print_int", &[types::I64], None, Ty::Void),
         ("print_float", &[types::F64], None, Ty::Void),
         ("print_bool", &[types::I8], None, Ty::Void),
@@ -300,6 +306,27 @@ fn declare_runtime_imports<M: Module>(
         ("env_get", &[types::I64], Some(types::I64), Ty::Str),
         ("time_now_ms", &[], Some(types::I64), Ty::I64),
         ("time_sleep_ms", &[types::I64], None, Ty::Void),
+        ("mayon_abs", &[types::I64], Some(types::I64), Ty::I64),
+        ("mayon_min", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("mayon_max", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("mayon_sum_list", &[types::I64], Some(types::I64), Ty::I64),
+        ("mayon_iter_range", &[types::I64, types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("mayon_iter_has_next", &[types::I64], Some(types::I8), Ty::Bool),
+        ("mayon_iter_next", &[types::I64], Some(types::I64), Ty::I64),
+        ("mayon_float_to_int", &[types::F64], Some(types::I64), Ty::I64),
+        ("mayon_bool_to_int", &[types::I8], Some(types::I64), Ty::I64),
+        ("mayon_str_to_int", &[types::I64], Some(types::I64), Ty::I64),
+        ("mayon_int_to_float", &[types::I64], Some(types::F64), Ty::F64),
+        ("mayon_bool_to_float", &[types::I8], Some(types::F64), Ty::F64),
+        ("mayon_str_to_float", &[types::I64], Some(types::F64), Ty::F64),
+        ("mayon_int_to_str", &[types::I64], Some(types::I64), Ty::Str),
+        ("mayon_float_to_str", &[types::F64], Some(types::I64), Ty::Str),
+        ("mayon_bool_to_str", &[types::I8], Some(types::I64), Ty::Str),
+        ("mayon_int_to_bool", &[types::I64], Some(types::I8), Ty::Bool),
+        ("mayon_float_to_bool", &[types::F64], Some(types::I8), Ty::Bool),
+        ("mayon_str_to_bool", &[types::I64], Some(types::I8), Ty::Bool),
+        ("mayon_task_spawn", &[types::I64, types::I64], Some(types::I64), Ty::I64),
+        ("mayon_task_await", &[types::I64], Some(types::I64), Ty::I64),
         ("fs_append", &[types::I64, types::I64], Some(types::I8), Ty::Bool),
         ("fs_mkdir", &[types::I64], Some(types::I8), Ty::Bool),
         ("fs_rmdir", &[types::I64], Some(types::I8), Ty::Bool),
@@ -728,6 +755,27 @@ fn jit_run_internal(program: &TypedProgram, release: bool, debug_mode: bool) -> 
     jit_builder.symbol("env_get", mayon_rt::env_get as *const u8);
     jit_builder.symbol("time_now_ms", mayon_rt::time_now_ms as *const u8);
     jit_builder.symbol("time_sleep_ms", mayon_rt::time_sleep_ms as *const u8);
+    jit_builder.symbol("mayon_abs", mayon_rt::mayon_abs as *const u8);
+    jit_builder.symbol("mayon_min", mayon_rt::mayon_min as *const u8);
+    jit_builder.symbol("mayon_max", mayon_rt::mayon_max as *const u8);
+    jit_builder.symbol("mayon_sum_list", mayon_rt::mayon_sum_list as *const u8);
+    jit_builder.symbol("mayon_iter_range", mayon_rt::mayon_iter_range as *const u8);
+    jit_builder.symbol("mayon_iter_has_next", mayon_rt::mayon_iter_has_next as *const u8);
+    jit_builder.symbol("mayon_iter_next", mayon_rt::mayon_iter_next as *const u8);
+    jit_builder.symbol("mayon_float_to_int", mayon_rt::mayon_float_to_int as *const u8);
+    jit_builder.symbol("mayon_bool_to_int", mayon_rt::mayon_bool_to_int as *const u8);
+    jit_builder.symbol("mayon_str_to_int", mayon_rt::mayon_str_to_int as *const u8);
+    jit_builder.symbol("mayon_int_to_float", mayon_rt::mayon_int_to_float as *const u8);
+    jit_builder.symbol("mayon_bool_to_float", mayon_rt::mayon_bool_to_float as *const u8);
+    jit_builder.symbol("mayon_str_to_float", mayon_rt::mayon_str_to_float as *const u8);
+    jit_builder.symbol("mayon_int_to_str", mayon_rt::mayon_int_to_str as *const u8);
+    jit_builder.symbol("mayon_float_to_str", mayon_rt::mayon_float_to_str as *const u8);
+    jit_builder.symbol("mayon_bool_to_str", mayon_rt::mayon_bool_to_str as *const u8);
+    jit_builder.symbol("mayon_int_to_bool", mayon_rt::mayon_int_to_bool as *const u8);
+    jit_builder.symbol("mayon_float_to_bool", mayon_rt::mayon_float_to_bool as *const u8);
+    jit_builder.symbol("mayon_str_to_bool", mayon_rt::mayon_str_to_bool as *const u8);
+    jit_builder.symbol("mayon_task_spawn", mayon_rt::mayon_task_spawn as *const u8);
+    jit_builder.symbol("mayon_task_await", mayon_rt::mayon_task_await as *const u8);
     jit_builder.symbol("fs_append", mayon_rt::fs_append as *const u8);
     jit_builder.symbol("fs_mkdir", mayon_rt::fs_mkdir as *const u8);
     jit_builder.symbol("fs_rmdir", mayon_rt::fs_rmdir as *const u8);
@@ -937,7 +985,7 @@ fn program_uses_threads(program: &TypedProgram) -> bool {
                     || then_body.iter().any(stmt_uses_threads)
                     || else_body.iter().any(stmt_uses_threads)
             }
-            TypedStmt::While { cond, body, .. } => {
+            TypedStmt::While { label, cond, body, .. } => {
                 expr_uses_threads(cond) || body.iter().any(stmt_uses_threads)
             }
             TypedStmt::Match {
@@ -946,7 +994,7 @@ fn program_uses_threads(program: &TypedProgram) -> bool {
                 expr_uses_threads(scrutinee)
                     || arms.iter().any(|a| a.body.iter().any(stmt_uses_threads))
             }
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => false,
+            TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => false,
         }
     }
     fn expr_uses_threads(e: &TypedExpr) -> bool {
@@ -954,7 +1002,8 @@ fn program_uses_threads(program: &TypedProgram) -> bool {
             TypedExprKind::Call { callee, args } => {
                 callee == "thread_spawn" || args.iter().any(expr_uses_threads)
             }
-            TypedExprKind::FuncAddr(_) => true,
+            TypedExprKind::FuncAddr(_) | TypedExprKind::AsyncCall { .. } => true,
+            TypedExprKind::Await(inner) => expr_uses_threads(inner),
             TypedExprKind::ListLit(es)
             | TypedExprKind::StructInit { args: es, .. }
             | TypedExprKind::EnumInit { args: es, .. } => es.iter().any(expr_uses_threads),
@@ -1078,7 +1127,7 @@ fn stmts_have_loop_or_funcaddr(stmts: &[TypedStmt]) -> bool {
                 }
             }
             TypedStmt::FieldAssign { .. } | TypedStmt::IndexAssign { .. } => return true,
-            TypedStmt::Break(_) | TypedStmt::Continue(_) => return true,
+            TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => return true,
         }
     }
     false
@@ -1228,7 +1277,7 @@ fn collect_hoistable_lists(
                     scan_stmts(then_body, used, tainted);
                     scan_stmts(else_body, used, tainted);
                 }
-                TypedStmt::While { cond, body, .. } => {
+                TypedStmt::While { label, cond, body, .. } => {
                     scan_expr(cond, used, tainted);
                     scan_stmts(body, used, tainted);
                 }
@@ -1241,7 +1290,7 @@ fn collect_hoistable_lists(
                     }
                 }
                 TypedStmt::ExprStmt { expr, .. } => scan_expr(expr, used, tainted),
-                TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+                TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => {}
             }
         }
     }
@@ -1575,7 +1624,7 @@ fn analyze_innermost_loop_bounds(
                     scan_stmt_accesses(then_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                     scan_stmt_accesses(else_body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                 }
-                TypedStmt::While { cond, body, .. } => {
+                TypedStmt::While { label, cond, body, .. } => {
                     scan_expr_accesses(cond, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                     scan_stmt_accesses(body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                 }
@@ -1587,7 +1636,7 @@ fn analyze_innermost_loop_bounds(
                         scan_stmt_accesses(&a.body, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                     }
                 }
-                TypedStmt::Break(_) | TypedStmt::Continue(_) => {}
+                TypedStmt::Break(_, _) | TypedStmt::Continue(_, _) => {}
             }
         }
     }
@@ -1708,7 +1757,8 @@ fn compile_fn<M: Module>(
                     | Ty::Struct(_)
                     | Ty::Enum(_)
                     | Ty::Option(_)
-                    | Ty::Result(_, _) => lowerer.builder.ins().iconst(types::I64, 0),
+                    | Ty::Result(_, _)
+                    | Ty::Task(_) => lowerer.builder.ins().iconst(types::I64, 0),
                     Ty::F64 => lowerer.builder.ins().f64const(0.0),
                     Ty::Bool => lowerer.builder.ins().iconst(types::I8, 0),
                     Ty::Void => unreachable!(),
@@ -1736,7 +1786,7 @@ struct FnLowerer<'a, 'b, M: Module> {
     vars: HashMap<String, (Variable, Ty)>,
     owned_scopes: Vec<Vec<(Variable, Ty)>>,
     temp_allocs: Vec<(Value, Ty)>,
-    loop_stack: Vec<(Block, Block, usize)>,
+    loop_stack: Vec<(Option<String>, Block, Block, usize)>,
     contracts: &'b [TypedContract],
     next_var: u32,
     ret_type: Ty,
@@ -1877,7 +1927,12 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
         }
     }
 
-    fn lower_while_body(&mut self, cond: &TypedExpr, body: &[TypedStmt]) -> Result<(), String> {
+    fn lower_while_body(
+        &mut self,
+        label: Option<&str>,
+        cond: &TypedExpr,
+        body: &[TypedStmt],
+    ) -> Result<(), String> {
         let header_bb = self.builder.create_block();
         let body_bb = self.builder.create_block();
         let exit_bb = self.builder.create_block();
@@ -1893,8 +1948,12 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
 
         self.builder.switch_to_block(body_bb);
         self.builder.seal_block(body_bb);
-        self.loop_stack
-            .push((header_bb, exit_bb, self.owned_scopes.len()));
+        self.loop_stack.push((
+            label.map(|s| s.to_string()),
+            header_bb,
+            exit_bb,
+            self.owned_scopes.len(),
+        ));
         let saved_vars = self.vars.clone();
         self.owned_scopes.push(Vec::new());
         let body_term = self.lower_stmts(body)?;
@@ -2047,8 +2106,8 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 | TypedStmt::Assign { span, .. }
                 | TypedStmt::FieldAssign { span, .. }
                 | TypedStmt::IndexAssign { span, .. }
-                | TypedStmt::Break(span)
-                | TypedStmt::Continue(span)
+                | TypedStmt::Break(_, span)
+                | TypedStmt::Continue(_, span)
                 | TypedStmt::Return { span, .. }
                 | TypedStmt::If { span, .. }
                 | TypedStmt::While { span, .. }
@@ -2204,7 +2263,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 self.builder.seal_block(merge_bb);
                 Ok(then_term && else_term)
             }
-            TypedStmt::While { cond, body, .. } => {
+            TypedStmt::While { label, cond, body, .. } => {
                 let mut prev_hoisted: Vec<(String, Option<(Value, Value)>)> = Vec::new();
                 if self.allow_inline_list {
                     let hoist_names = collect_hoistable_lists(cond, body, &self.vars);
@@ -2298,19 +2357,19 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     for lname in fast_lists {
                         self.unchecked_loop_lists.insert(lname);
                     }
-                    self.lower_while_body(cond, body)?;
+                    self.lower_while_body(label.as_deref(), cond, body)?;
                     self.unchecked_loop_lists.clear();
                     self.builder.ins().jump(after_bb, &[]);
 
                     self.builder.switch_to_block(slow_entry_bb);
                     self.builder.seal_block(slow_entry_bb);
-                    self.lower_while_body(cond, body)?;
+                    self.lower_while_body(label.as_deref(), cond, body)?;
                     self.builder.ins().jump(after_bb, &[]);
 
                     self.builder.switch_to_block(after_bb);
                     self.builder.seal_block(after_bb);
                 } else {
-                    self.lower_while_body(cond, body)?;
+                    self.lower_while_body(label.as_deref(), cond, body)?;
                 }
 
                 for (name, old) in prev_hoisted {
@@ -2322,21 +2381,37 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 }
                 Ok(false)
             }
-            TypedStmt::Break(_) => {
-                let &(_, exit_bb, scope_depth) = self
-                    .loop_stack
-                    .last()
-                    .ok_or_else(|| "`break` outside of loop in codegen".to_string())?;
+            TypedStmt::Break(label, _) => {
+                let (_, _, exit_bb, scope_depth) = if let Some(lbl) = label {
+                    self.loop_stack
+                        .iter()
+                        .rfind(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .ok_or_else(|| format!("unknown loop label '{}' in codegen", lbl))?
+                        .clone()
+                } else {
+                    self.loop_stack
+                        .last()
+                        .ok_or_else(|| "`break` outside of loop in codegen".to_string())?
+                        .clone()
+                };
                 self.release_temps();
                 self.release_scopes_down_to(scope_depth);
                 self.builder.ins().jump(exit_bb, &[]);
                 Ok(true)
             }
-            TypedStmt::Continue(_) => {
-                let &(header_bb, _, scope_depth) = self
-                    .loop_stack
-                    .last()
-                    .ok_or_else(|| "`continue` outside of loop in codegen".to_string())?;
+            TypedStmt::Continue(label, _) => {
+                let (_, header_bb, _, scope_depth) = if let Some(lbl) = label {
+                    self.loop_stack
+                        .iter()
+                        .rfind(|(l, _, _, _)| l.as_deref() == Some(lbl.as_str()))
+                        .ok_or_else(|| format!("unknown loop label '{}' in codegen", lbl))?
+                        .clone()
+                } else {
+                    self.loop_stack
+                        .last()
+                        .ok_or_else(|| "`continue` outside of loop in codegen".to_string())?
+                        .clone()
+                };
                 self.release_temps();
                 self.release_scopes_down_to(scope_depth);
                 self.builder.ins().jump(header_bb, &[]);
@@ -3015,6 +3090,16 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     let v = self.lower_expr(&args[0])?.unwrap();
                     return Ok(Some(self.builder.ins().sqrt(v)));
                 }
+                let mapped_callee = match callee.as_str() {
+                    "abs" => "mayon_abs",
+                    "min" => "mayon_min",
+                    "max" => "mayon_max",
+                    "sum" => "mayon_sum_list",
+                    "iter_range" => "mayon_iter_range",
+                    "iter_has_next" => "mayon_iter_has_next",
+                    "next" => "mayon_iter_next",
+                    other => other,
+                };
                 if self.inline_depth < 2 && callee != &self.current_fn_name {
                     if let Some(callee_fn) = self.inlinable_fns.get(callee) {
                         let mut arg_vals = Vec::with_capacity(args.len());
@@ -3068,7 +3153,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 }
                 let (fid, ret_ty) = self
                     .func_ids
-                    .get(callee)
+                    .get(mapped_callee)
                     .ok_or_else(|| format!("unknown function '{}' in codegen", callee))?
                     .clone();
                 let local_callee = self.module.declare_func_in_func(fid, self.builder.func);
@@ -3107,6 +3192,34 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                     .clone();
                 let fref = self.module.declare_func_in_func(fid, self.builder.func);
                 Ok(Some(self.builder.ins().func_addr(types::I64, fref)))
+            }
+            TypedExprKind::AsyncCall { callee, args } => {
+                let (fid, _) = self
+                    .func_ids
+                    .get(callee)
+                    .ok_or_else(|| format!("unknown async function '{}'", callee))?
+                    .clone();
+                let fref = self.module.declare_func_in_func(fid, self.builder.func);
+                let fn_ptr = self.builder.ins().func_addr(types::I64, fref);
+                let arg_val = if args.is_empty() {
+                    self.builder.ins().iconst(types::I64, 0)
+                } else {
+                    let v = self.lower_expr(&args[0])?.unwrap();
+                    self.pack_to_i64(v, &args[0].ty)
+                };
+                let task_handle = self
+                    .call_runtime("mayon_task_spawn", &[fn_ptr, arg_val])
+                    .unwrap();
+                Ok(Some(task_handle))
+            }
+            TypedExprKind::Await(inner) => {
+                let handle = self.lower_expr(inner)?.unwrap();
+                let raw = self.call_runtime("mayon_task_await", &[handle]).unwrap();
+                if expr.ty == Ty::Void {
+                    Ok(None)
+                } else {
+                    Ok(Some(self.unpack_from_i64(raw, &expr.ty)))
+                }
             }
         }
     }

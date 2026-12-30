@@ -1,0 +1,69 @@
+# 14. Complex Async Concurrency: Worker Pool + Channel + Mutex + Atomic
+# Demonstrates a multi-worker job queue combining async/await, chan_*, mutex_*, and atomic_*.
+
+struct PipelineCtx:
+    jobs_ch: int
+    results_ch: int
+    audit_lock: int
+    processed_count: int
+
+
+async def worker(ctx: PipelineCtx) -> int:
+    let mut handled = 0
+    while true:
+        let job_id = chan_recv(ctx.jobs_ch)
+        # chan_recv returns 0 once jobs_ch is closed and empty
+        if job_id == 0:
+            break
+
+        let score = job_id * job_id
+
+        # 1. Lock-free atomic counter update across all workers
+        let _seq = atomic_add(ctx.processed_count, 1)
+
+        # 2. Mutex-guarded critical section (e.g., ordered audit/shared state)
+        mutex_lock(ctx.audit_lock)
+        let _sent = chan_send(ctx.results_ch, score)
+        mutex_unlock(ctx.audit_lock)
+
+        handled += 1
+    return handled
+
+
+def main() -> int:
+    let jobs_ch = chan_new()
+    let results_ch = chan_new()
+    let audit_lock = mutex_new()
+    let processed = atomic_new(0)
+
+    # Enqueue 12 non-zero job IDs (1..=12), then close the job queue
+    for job_id in 1..13:
+        let _ok = chan_send(jobs_ch, job_id)
+    chan_close(jobs_ch)
+
+    let ctx = PipelineCtx(jobs_ch, results_ch, audit_lock, processed)
+
+    # Spawn 3 concurrent async workers on the multi-core thread pool
+    let w1 = worker(ctx)
+    let w2 = worker(ctx)
+    let w3 = worker(ctx)
+
+    let total_handled = (await w1) + (await w2) + (await w3)
+    let atomic_total = atomic_load(processed)
+
+    # Drain all scores from results_ch (1^2 + 2^2 + ... + 12^2 = 650)
+    let mut total_score = 0
+    let num_results = chan_len(results_ch)
+    for _i in range(num_results):
+        total_score += chan_recv(results_ch)
+
+    # Clean up synchronization handles
+    mutex_free(audit_lock)
+    atomic_free(processed)
+    chan_free(jobs_ch)
+    chan_free(results_ch)
+
+    print_int(total_handled)
+    print_int(atomic_total)
+    print_int(total_score)
+    return 0

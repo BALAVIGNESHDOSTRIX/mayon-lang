@@ -1,0 +1,118 @@
+# Project 2: Smart Fleet & Logistics Management (OOP Showcase)
+# Demonstrates Encapsulation, Inheritance (via Composition), Polymorphism (enum + match), and Abstraction.
+
+# 1. ENCAPSULATION: VehicleCore groups state and enforces invariants via methods & contracts.
+struct VehicleCore:
+    id: int
+    odometer_km: int
+    energy_pct: int
+
+impl VehicleCore:
+    def drive(self: mut ref VehicleCore, km: int, energy_used: int):
+        requires km > 0
+        requires energy_used >= 0
+        self.odometer_km += km
+        if self.energy_pct >= energy_used:
+            self.energy_pct -= energy_used
+        else:
+            self.energy_pct = 0
+
+    def recharge(self: mut ref VehicleCore, pct: int):
+        requires pct > 0
+        self.energy_pct += pct
+        if self.energy_pct > 100:
+            self.energy_pct = 100
+
+    def odometer(self: ref VehicleCore) -> int:
+        ensures result >= 0
+        return self.odometer_km
+
+
+# 2. INHERITANCE VIA COMPOSITION: Specialized vehicles embed VehicleCore and add domain fields/behavior.
+struct DeliveryVan:
+    core: VehicleCore
+    cargo_kg: int
+
+impl DeliveryVan:
+    def trip_cost(self: ref DeliveryVan, km: int) -> int:
+        requires km > 0
+        # Base rate $2/km + $1 per 100kg of cargo
+        return (km * 2) + (self.cargo_kg / 100)
+
+
+struct ElectricScooter:
+    core: VehicleCore
+    battery_kwh: int
+
+impl ElectricScooter:
+    def trip_cost(self: ref ElectricScooter, km: int) -> int:
+        requires km > 0
+        # Lightweight EV: $1/km flat + $5 battery wear
+        return km + 5
+
+
+struct HeavyTruck:
+    core: VehicleCore
+    axles: int
+
+impl HeavyTruck:
+    def trip_cost(self: ref HeavyTruck, km: int) -> int:
+        requires km > 0
+        # Heavy freight: $4/km + $10 per axle toll
+        return (km * 4) + (self.axles * 10)
+
+
+# 3. POLYMORPHISM: Tagged enum unifies distinct concrete types under one dispatch interface.
+enum FleetVehicle:
+    Van(DeliveryVan)
+    Scooter(ElectricScooter)
+    Truck(HeavyTruck)
+
+
+# 4. ABSTRACTION: Callers compute trip cost without knowing the concrete vehicle implementation.
+def dispatch_trip_cost(v: FleetVehicle, km: int) -> int:
+    requires km > 0
+    match v:
+        case FleetVehicle.Van(van):
+            return van.trip_cost(km)
+        case FleetVehicle.Scooter(scooter):
+            return scooter.trip_cost(km)
+        case FleetVehicle.Truck(truck):
+            return truck.trip_cost(km)
+
+
+def main() -> int:
+    let mut van_core = VehicleCore(101, 1200, 85)
+    van_core.drive(40, 15)
+    van_core.recharge(10)
+    let van_odo = van_core.odometer()
+    let van = DeliveryVan(van_core, 600)
+
+    let mut scooter_core = VehicleCore(202, 300, 90)
+    scooter_core.drive(12, 20)
+    let scooter_odo = scooter_core.odometer()
+    let scooter = ElectricScooter(scooter_core, 2)
+
+    let mut truck_core = VehicleCore(303, 8500, 75)
+    truck_core.drive(120, 35)
+    let truck_odo = truck_core.odometer()
+    let truck = HeavyTruck(truck_core, 4)
+
+    let f_van = FleetVehicle.Van(van)
+    let f_scooter = FleetVehicle.Scooter(scooter)
+    let f_truck = FleetVehicle.Truck(truck)
+
+    let c1 = dispatch_trip_cost(f_van, 40)
+    let c2 = dispatch_trip_cost(f_scooter, 12)
+    let c3 = dispatch_trip_cost(f_truck, 120)
+    let total_cost = c1 + c2 + c3
+
+    print_str("=== Smart Fleet OOP Report ===")
+    print_int(van_odo)
+    print_int(scooter_odo)
+    print_int(truck_odo)
+    print_int(c1)
+    print_int(c2)
+    print_int(c3)
+    print_int(total_cost)
+    return 0
