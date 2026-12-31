@@ -20,14 +20,14 @@ These Terms of Service ("Terms") govern your use of the **official hosted Mayon 
 
 Mayon follows an **open-core** model: public open source stays free so the community can grow freely, and paid plans fund infrastructure and deliver time-saving services for teams and enterprises.
 
-### Free Tier (Builds Love)
+### Free Tier (Community & Open Source)
 
 | Plan | Rate | Who It Is For | Included Features & Limits |
 | --- | --- | --- | --- |
 | **Consumer / Reader** | Free | Everyone browsing, searching, and installing public packages | Fair-use index/API rate limits; public packages resolve directly from their Git host (e.g., GitHub/GitLab) |
 | **Community Publisher (Public OSS)** | Free | Indie developers & open-source authors indexing **public** Git-hosted packages | Unlimited **metadata-only** public package entries (name, version, Git URL, commit SHA, SHA-256 checksum); no hosted artifact storage |
 
-### Paid Tier (Builds Income)
+### Paid Tier (Teams & Enterprise)
 
 | Plan | Monthly Rate | Annual Rate | Who It Is For | Included Features & Limits |
 | --- | --- | --- | --- | --- |

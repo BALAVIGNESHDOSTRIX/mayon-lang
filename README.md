@@ -179,9 +179,9 @@ This repository uses a **dual-scope open-core license**:
 
 *(The **"Mayon"** name and brand remain trademarks reserved for official releases; see Section 6 of [LICENSE](LICENSE). Third-party dependency attributions are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).)*
 
-### Free Tier (Builds Love) vs. Paid Tier (Builds Income)
+### Free Tier vs. Paid Tier
 
-| Area | Free Tier (Builds Love) | Paid Tier (Builds Income) |
+| Area | Free Tier (Open Source & Evaluation) | Paid Tier (Commercial & Teams) |
 | --- | --- | --- |
 | **Compiler, Runtime & Stdlib** ([LICENSE](LICENSE)) | Full `Apache-2.0` compiler (`mayon run` / `mayon build`), `mayon_rt`, stdlib, LSP, REPL & installers — commercial native apps free forever | — *(always free & open source)* |
 | **Mayon MVM (`mayon-mvm`)** ([LICENSE](crates/mayon-mvm/LICENSE)) | Free for **non-commercial & non-production** use (personal, student, evaluation) | Paid commercial/production license + Enterprise security (sandboxing, signed `.mync`, audit logs) |
