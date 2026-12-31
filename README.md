@@ -83,7 +83,8 @@ mayon migrate app.py app.myn
 - **Language Core:** Top-level `const` (compile-time folded), tagged `enum` (unit & payload variants), exhaustive `match` / `case` pattern matching, and `Option[T]` / `Result[T, E]` with `?` propagation.
 - **Runtime Hardening:** Refcounted per-scope `str` reclamation (zero leaks in long-running loops/servers), exact `line:col` runtime trap diagnostics, and crash-isolated recoverable REPL sessions.
 - **Toolchain & DX:** Standalone installers (`.msi`, `install.ps1`, `install.sh`), `mayon new <project>`, `mayon --version`, direct system-linker AOT (`cc`/`clang`/`gcc` + `mayon_rt` staticlib), built-in `mayon lsp`, and interactive `(mdb)` debugger (`mayon debug`, `breakpoint()`, `pdb.set_trace()`).
-- **Python-Like Stdlib (`import io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`):** Streaming file handles (`io.open`, `readline`, `readlines`, `seek`, `tell`), recursive directory ops (`os.makedirs`, `os.rmtree`, `os.args`), monotonic/UTC clocks (`time.perf_counter`, `utc_iso`, `format_utc`), tempfiles (`tempfile.mkstemp`, `mkdtemp`, `write_temp`), zero-dependency JSON, and TCP/UDP/DNS/HTTP (`GET` & `POST`).
+- **Python-Like Stdlib:** `io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`, plus Tier 1–3 modules (`math`, `re`, `datetime`, `logging`, `pathlib`, `sys`, `hashlib`, `secrets`, `base64`, `urllib`, `csv`, `zlib`, `uuid`, `subprocess`, bundled `sqlite3`, and `unittest`).
+- **Async & Concurrency:** `async def` / `await`, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, and async `proc_spawn` (see [examples/14_async_sync_pipeline.myn](examples/14_async_sync_pipeline.myn)).
 
 ---
 
@@ -119,9 +120,9 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `mayon-verify` | Contract verifier, checked constant folding, content-addressed `ProofCache`, and loop bounds-check elimination |
 | `mayon-codegen-cranelift` | Cranelift JIT (including `jit_run_debug`) & AOT (`.obj`/`.o`/`.mylib` + C-ABI `main`) backend with inline `#[repr(C)]` `List` access, loop-invariant hoisting, and IR inlining |
 | `mayon-rt` | Thread-safe C-ABI runtime (refcounted `str`/`List`/`Dict`/`Struct`/`Enum`, OS threads, `Mutex`, `AtomicI64`, MPMC `Channel`, async `proc_spawn`, streaming `io`, `os`, `time`, `tempfile`, `json`, TCP/UDP/DNS/HTTP, `(mdb)` debugger) |
-| `mayon-migrate` | Python-to-Mayon transpiler + `migration-report.md` generator |
-| `mayon-mvm` | **Mayon Virtual Machine (`mvm`)** — portable `.mync` binary bundle codec, FNV-1a integrity verifier, and Cranelift JIT runner |
-| `mayon-driver` | `mayon` CLI (`repl`, `new`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build --portable`, `inspect`, `build-lib`, `migrate`, `fmt`) |
+| `mayon-migrate` | *(Proprietary add-on)* Python-to-Mayon transpiler (`rustpython-parser` + `num-bigint`) + `migration-report.md` generator |
+| `mayon-mvm` | *(Proprietary add-on)* **Mayon Virtual Machine (`mvm`)** — portable `.mync` binary bundle codec, FNV-1a integrity verifier, and Cranelift JIT runner |
+| `mayon-driver` | `mayon` CLI (`repl`, `new`, `debug`, `lsp`, `lex`, `parse`, `check`, `lint`, `run`, `build`, `build-lib`, `fmt`; optional `--features migrate`, `mvm`, or `proprietary`) |
 
 ---
 
@@ -140,8 +141,14 @@ See the [Official Documentation](https://docs.mayon-lang.infidos.com) for full s
 Only needed if you are hacking on `mayonc` itself:
 
 ```powershell
-# Run all workspace tests (94 tests)
+# Run all workspace tests
 cargo test --workspace
+
+# Build pure Apache-2.0 `mayon` CLI (default)
+cargo build --release -p mayon-driver -p mayon-rt
+
+# Build with proprietary add-ons (`mayon migrate` + `mayon build --portable`)
+cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt --features mayon-driver/proprietary
 
 # Install locally from source into ~/.mayon/bin
 .\install.ps1          # Windows
@@ -157,7 +164,8 @@ cargo test --workspace
 
 - `interface` definitions & `impl Interface for Struct` blocks, compiler-checked `@decorators`, and comment-preserving `mayon fmt`.
 - Alias-aware bounds-check elimination under `Ergonomic` mode and persistent on-disk `ProofCache`.
-- LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), `async`/`await`, TLS/HTTPS, and DWARF/PDB native debug info.
+- LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), TLS/HTTPS, and DWARF/PDB native debug info.
+- **Coming Soon — Ecosystem & Platform:** Official **Mayon Package Registry** (`registry.mayon-lang.infidos.com`, Git-indexed free public OSS + Pro/Team hosted private & prebuilt `.mylib` packages), Cross-OS `.mylib` Build Farm, **`mayon deploy`** managed hosting, and hosted `mayon-migrate` SaaS / `mayon-mvm` Enterprise (see [REGISTRY_TOS.md](REGISTRY_TOS.md)).
 
 ---
 
