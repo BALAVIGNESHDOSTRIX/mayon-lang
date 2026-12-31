@@ -1,0 +1,73 @@
+Mayon Proprietary Source-Available License (v1.0) -- mayon-mvm
+================================================================
+
+Effective Date: 2026-12-31
+Licensor: Balavignesh M ("Licensor")
+Licensed Component: crates/mayon-mvm (Mayon Virtual Machine / portable .mync
+                    runtime, "mvm") and associated binaries/documentation
+                    ("Component").
+Contact: balavignesh@infidos.com | crystelpheonix@gmail.com
+
+IMPORTANT: This Component is NOT licensed under the Apache License 2.0.
+The core Mayon compiler and runtime (mayon_rt) remain Apache-2.0 (see root
+LICENSE). Native executables built with `mayon build` are NOT restricted by
+this Component license.
+
+1. FREE NON-COMMERCIAL & NON-PRODUCTION GRANT
+   Subject to Section 3, Licensor grants you a worldwide, non-exclusive,
+   royalty-free license (revocable for breach) to use, copy, and run this
+   Component solely for:
+   (a) Personal, hobby, educational, student, or academic use; and
+   (b) Non-commercial evaluation, prototyping, or non-production testing.
+
+   This free grant does NOT permit deploying, embedding, or operating this
+   Component in commercial products, paid services, or production
+   environments.
+
+2. COMMERCIAL & PRODUCTION LICENSE (PAID)
+   Any commercial deployment, commercial redistribution, or production use
+   of this Component requires a valid paid commercial license or agreement
+   from Licensor. Upon payment, your rights are governed by your signed
+   Order Form, Invoice, or Enterprise Agreement.
+
+3. RESTRICTIONS
+   Without a separate written agreement with Licensor, you may NOT:
+   (a) Deploy, embed, or use this Component for commercial or production
+       purposes without a paid license;
+   (b) Resell, rebrand, sublicense, or redistribute this Component as a
+       standalone runtime or competing hosted/cloud execution service;
+   (c) Circumvent any license key or technical restriction; or
+   (d) Remove or obscure copyright, attribution, or license notices.
+
+4. INTELLECTUAL PROPERTY
+   Licensor retains all right, title, and interest in and to this Component
+   and the "Mayon" name and trademarks.
+
+5. THIRD-PARTY COMPONENTS
+   Third-party dependencies remain governed by their own permissive
+   licenses documented in THIRD_PARTY_NOTICES.md at the repository root.
+
+6. NO WARRANTY & LIMITATION OF LIABILITY
+   THIS COMPONENT IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO MERCHANTABILITY,
+   FITNESS FOR A PARTICULAR PURPOSE, AND NONINFRINGEMENT. IN NO EVENT SHALL
+   LICENSOR BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+   CONSEQUENTIAL DAMAGES. LICENSOR'S TOTAL AGGREGATE LIABILITY SHALL NOT
+   EXCEED THE GREATER OF: (A) THE AMOUNT ACTUALLY PAID BY YOU FOR THIS
+   COMPONENT IN THE TWELVE (12) MONTHS PRECEDING THE CLAIM, OR (B) USD $100
+   (OR INR 8,500).
+
+7. TERMINATION
+   If you violate any term of this License, your rights terminate
+   automatically unless cured within thirty (30) days of written notice.
+   Sections 4, 6, and 8 survive termination.
+
+8. GOVERNING LAW & JURISDICTION
+   This License is governed by the laws of India, without regard to
+   conflict-of-law principles. Any dispute shall be subject to the
+   exclusive jurisdiction of the competent courts in Salem, Tamil Nadu,
+   India.
+
+9. COMMERCIAL LICENSING CONTACT
+   Balavignesh M (Salem, Tamil Nadu, India)
+   Email: balavignesh@infidos.com | crystelpheonix@gmail.com

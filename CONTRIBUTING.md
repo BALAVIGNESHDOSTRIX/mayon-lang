@@ -60,4 +60,5 @@ cargo fmt --all -- --check
 
 ## Licensing of Contributions
 
-Mayon is licensed under the **Business Source License 1.1 (BSL 1.1)** (converting to Apache-2.0 on **2041-12-23**); see [LICENSE](LICENSE). By submitting a pull request, you agree that your contributions are licensed under the project's [LICENSE](LICENSE).
+- **Core crates** (everything except `crates/mayon-migrate` and `crates/mayon-mvm`) are licensed under the **Apache License, Version 2.0**; see [LICENSE](LICENSE). By submitting a pull request to those crates, you agree that your contributions are licensed under the **Apache License, Version 2.0**.
+- **Proprietary add-on crates** (`crates/mayon-migrate` and `crates/mayon-mvm`) are licensed under their own proprietary source-available licenses (free for non-commercial & non-production use; paid for commercial/production use); see [crates/mayon-migrate/LICENSE](crates/mayon-migrate/LICENSE) and [crates/mayon-mvm/LICENSE](crates/mayon-mvm/LICENSE). By submitting a pull request to those crates, you agree to grant Licensor rights to license your contribution under those terms.

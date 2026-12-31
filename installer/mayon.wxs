@@ -20,6 +20,7 @@
       <Directory Id="ProgramFiles64Folder">
         <Directory Id="INSTALLFOLDER" Name="Mayon">
           <Directory Id="BINFOLDER" Name="bin" />
+          <Directory Id="LICENSESFOLDER" Name="licenses" />
         </Directory>
       </Directory>
     </Directory>
@@ -40,8 +41,19 @@
       </Component>
     </DirectoryRef>
 
+    <DirectoryRef Id="LICENSESFOLDER">
+      <Component Id="MayonLicenses" Guid="C9D5E6F7-2345-4A01-9B8C-7D6E5F4A3B21" Win64="yes">
+        <File Id="LicenseApache" Source="$(var.StageDir)\licenses\LICENSE" KeyPath="yes" />
+        <File Id="LicenseMigrate" Source="$(var.StageDir)\licenses\LICENSE-mayon-migrate.txt" />
+        <File Id="LicenseMvm" Source="$(var.StageDir)\licenses\LICENSE-mayon-mvm.txt" />
+        <File Id="RegistryTos" Source="$(var.StageDir)\licenses\REGISTRY_TOS.md" />
+        <File Id="ThirdPartyNotices" Source="$(var.StageDir)\licenses\THIRD_PARTY_NOTICES.md" />
+      </Component>
+    </DirectoryRef>
+
     <Feature Id="ProductFeature" Title="Mayon Compiler" Level="1">
       <ComponentRef Id="MayonBinaries" />
+      <ComponentRef Id="MayonLicenses" />
     </Feature>
 
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />

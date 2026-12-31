@@ -8,6 +8,12 @@ authors.workspace = true
 name = "mayon"
 path = "src/main.rs"
 
+[features]
+default = []
+migrate = ["dep:mayon-migrate"]
+mvm = ["dep:mayon-mvm"]
+proprietary = ["migrate", "mvm"]
+
 [dependencies]
 mayon-lexer = { path = "../mayon-lexer" }
 mayon-parser = { path = "../mayon-parser" }
@@ -17,5 +23,5 @@ mayon-borrowck = { path = "../mayon-borrowck" }
 mayon-verify = { path = "../mayon-verify" }
 mayon-codegen-cranelift = { path = "../mayon-codegen-cranelift" }
 mayon-rt = { path = "../mayon-rt" }
-mayon-migrate = { path = "../mayon-migrate" }
-mayon-mvm = { path = "../mayon-mvm" }
+mayon-migrate = { path = "../mayon-migrate", optional = true }
+mayon-mvm = { path = "../mayon-mvm", optional = true }

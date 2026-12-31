@@ -18,7 +18,7 @@ cd "$REPO_ROOT"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   echo "=== 1. Building Mayon Compiler & MVM (release) ==="
-  cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt
+  cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt --features mayon-driver/proprietary
 fi
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
@@ -57,6 +57,13 @@ fi
 if [ -n "$RLIB_SRC" ] && [ -f "$RLIB_SRC" ]; then
   install -m 0644 "$RLIB_SRC" "$STAGE_DIR/usr/local/bin/libmayon_rt.rlib"
 fi
+
+mkdir -p "$STAGE_DIR/usr/share/doc/mayon"
+install -m 0644 "$REPO_ROOT/LICENSE" "$STAGE_DIR/usr/share/doc/mayon/LICENSE"
+install -m 0644 "$REPO_ROOT/crates/mayon-migrate/LICENSE" "$STAGE_DIR/usr/share/doc/mayon/LICENSE-mayon-migrate.txt"
+install -m 0644 "$REPO_ROOT/crates/mayon-mvm/LICENSE" "$STAGE_DIR/usr/share/doc/mayon/LICENSE-mayon-mvm.txt"
+install -m 0644 "$REPO_ROOT/REGISTRY_TOS.md" "$STAGE_DIR/usr/share/doc/mayon/REGISTRY_TOS.md"
+install -m 0644 "$REPO_ROOT/THIRD_PARTY_NOTICES.md" "$STAGE_DIR/usr/share/doc/mayon/THIRD_PARTY_NOTICES.md"
 
 cat > "$STAGE_DIR/DEBIAN/control" <<EOF
 Package: mayon

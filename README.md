@@ -169,12 +169,26 @@ cargo test --workspace
 
 ---
 
-## License & Attribution
+## License, Open-Core Model & Attribution
 
-Created and maintained by **BALAVIGNESH M**.
+Created and maintained by **BALAVIGNESH M** (Salem, Tamil Nadu, India).
 
-Licensed under the **Business Source License 1.1 (BSL 1.1)** — see [LICENSE](LICENSE).
+This repository uses a **dual-scope open-core license**:
+- **Core Compiler & Runtime (`Apache-2.0`):** All core crates (`mayon-lexer`, `mayon-parser`, `mayon-hir`, `mayon-typeck`, `mayon-mir`, `mayon-borrowck`, `mayon-verify`, `mayon-codegen-cranelift`, `mayon-rt`, and `mayon-driver`) are free and open source under the [Apache License 2.0](LICENSE) — use, modify, and ship commercial native apps built with `mayon build` with **no revenue limits and no royalties**.
+- **Proprietary Add-Ons (`mayon-migrate` & `mayon-mvm`):** **Free for non-commercial and non-production use only** (personal, student, academic, hobby, evaluation). Commercial or production use requires a paid license — see [crates/mayon-migrate/LICENSE](crates/mayon-migrate/LICENSE) and [crates/mayon-mvm/LICENSE](crates/mayon-mvm/LICENSE).
 
-- **Free:** Non-production, personal/educational, evaluation use, and commercial production use for organizations under **\$1,200,000 USD (approx. ₹10 Crore INR)** annual gross revenue (excluding competing hosted compiler/registry services).
-- **Commercial License (\$1,200,000+ USD / ₹10 Crore+ INR annual gross revenue):** **\$10,000 USD / year** — contact `balavignesh@infidos.com` or `crystelpheonix@gmail.com`.
-- **Change Date:** Converts to Apache-2.0 on **2041-12-23**.
+*(The **"Mayon"** name and brand remain trademarks reserved for official releases; see Section 6 of [LICENSE](LICENSE). Third-party dependency attributions are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).)*
+
+### Free Tier (Builds Love) vs. Paid Tier (Builds Income)
+
+| Area | Free Tier (Builds Love) | Paid Tier (Builds Income) |
+| --- | --- | --- |
+| **Compiler, Runtime & Stdlib** ([LICENSE](LICENSE)) | Full `Apache-2.0` compiler (`mayon run` / `mayon build`), `mayon_rt`, stdlib, LSP, REPL & installers — commercial native apps free forever | — *(always free & open source)* |
+| **Mayon MVM (`mayon-mvm`)** ([LICENSE](crates/mayon-mvm/LICENSE)) | Free for **non-commercial & non-production** use (personal, student, evaluation) | Paid commercial/production license + Enterprise security (sandboxing, signed `.mync`, audit logs) |
+| **Python → Mayon (`mayon-migrate`)** ([LICENSE](crates/mayon-migrate/LICENSE)) | Free for **non-commercial & non-production** use (personal, student, evaluation) | Paid commercial/production license, whole-repo migration & test-parity services |
+| **Package Registry** ([REGISTRY_TOS.md](REGISTRY_TOS.md)) | Free browsing & **free Git-indexed public OSS packages** (metadata + commit SHA + checksum) | **Pro / Team** (₹499/mo or ₹4,999/yr): hosted private packages, cached tarballs, prebuilt `.mylib` binaries, 25 GB storage, team seats, scoped tokens, security scans & signed artifacts |
+| **Verification & Compliance (`mayon-verify`)** | Built-in compiler checks | Paid audit/proof reports & CI compliance dashboards *(planned)* |
+| **Cloud Deploy** | Self-host compiled native binaries anywhere | Managed one-click hosting tuned for Mayon apps *(planned)* |
+| **Enterprise Support & SLAs** | Community GitHub issues & docs | Annual support contracts, SLAs, custom native bindings & training |
+
+Contact: `balavignesh@infidos.com` | `crystelpheonix@gmail.com`

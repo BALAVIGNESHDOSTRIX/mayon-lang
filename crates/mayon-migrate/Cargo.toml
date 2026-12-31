@@ -4,4 +4,4 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-rustpython-parser = "0.4"
+rustpython-parser = { version = "0.4", default-features = false, features = ["location", "num-bigint"] }

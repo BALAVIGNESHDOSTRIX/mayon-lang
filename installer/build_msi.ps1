@@ -5,7 +5,7 @@ Push-Location $repoRoot
 
 try {
     Write-Host "=== 1. Building Mayon Compiler & MVM (release) ==="
-    cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt
+    cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt --features mayon-driver/proprietary
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     $stageDir = Join-Path $repoRoot "target\msi_stage"
@@ -48,6 +48,23 @@ try {
     $latestRlib = $rlibCandidates | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     Copy-Item -Force $latestRlib.FullName (Join-Path $stageDir "libmayon_rt.rlib")
 
+    $licensesStageDir = Join-Path $stageDir "licenses"
+    New-Item -ItemType Directory -Force -Path $licensesStageDir | Out-Null
+    $licenseFiles = @(
+        @{ Src = (Join-Path $repoRoot "LICENSE"); Dst = "LICENSE" },
+        @{ Src = (Join-Path $repoRoot "crates\mayon-migrate\LICENSE"); Dst = "LICENSE-mayon-migrate.txt" },
+        @{ Src = (Join-Path $repoRoot "crates\mayon-mvm\LICENSE"); Dst = "LICENSE-mayon-mvm.txt" },
+        @{ Src = (Join-Path $repoRoot "REGISTRY_TOS.md"); Dst = "REGISTRY_TOS.md" },
+        @{ Src = (Join-Path $repoRoot "THIRD_PARTY_NOTICES.md"); Dst = "THIRD_PARTY_NOTICES.md" }
+    )
+    foreach ($lf in $licenseFiles) {
+        if (-not (Test-Path $lf.Src)) {
+            Write-Error "Missing license/notice file: $($lf.Src)"
+            exit 1
+        }
+        Copy-Item -Force $lf.Src (Join-Path $licensesStageDir $lf.Dst)
+    }
+
     Write-Host "`n=== 2. Locating WiX Toolset (candle.exe / light.exe) ==="
     $candle = (Get-Command candle.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
     $light = (Get-Command light.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue)
@@ -85,9 +102,40 @@ try {
     Write-Host "Using light:  $light"
 
     Write-Host "`n=== 3. Building MSI Installer ==="
-    $licenseTxtPath = Join-Path $repoRoot "LICENSE"
+    $coreLicenseText = Get-Content -Raw -Path (Join-Path $repoRoot "LICENSE")
+    $migrateLicenseText = Get-Content -Raw -Path (Join-Path $repoRoot "crates\mayon-migrate\LICENSE")
+    $mvmLicenseText = Get-Content -Raw -Path (Join-Path $repoRoot "crates\mayon-mvm\LICENSE")
+    $combinedLicenseText = @"
+MAYON INSTALLER LICENSE SUMMARY
+===============================
+- Core Mayon Compiler & Runtime (mayon, mayon_rt, stdlib):
+  Apache License, Version 2.0 (free for commercial & non-commercial use).
+- Add-on Components (mayon-migrate, mayon-mvm):
+  Mayon Proprietary Source-Available License v1.0 (free for non-commercial
+  and non-production use; paid license required for commercial/production use).
+- Official Package Registry Terms (REGISTRY_TOS.md) and Third-Party
+  Attributions (THIRD_PARTY_NOTICES.md) are installed in the licenses\ folder.
+
+================================================================================
+SECTION 1: CORE COMPILER & RUNTIME -- APACHE LICENSE, VERSION 2.0
+================================================================================
+
+$coreLicenseText
+
+================================================================================
+SECTION 2: mayon-migrate -- PROPRIETARY SOURCE-AVAILABLE LICENSE (v1.0)
+================================================================================
+
+$migrateLicenseText
+
+================================================================================
+SECTION 3: mayon-mvm -- PROPRIETARY SOURCE-AVAILABLE LICENSE (v1.0)
+================================================================================
+
+$mvmLicenseText
+"@
     $licenseRtf = Join-Path $stageDir "LICENSE.rtf"
-    $licenseBody = (Get-Content -Raw -Path $licenseTxtPath) -replace '\\', '\\' -replace '\{', '\{' -replace '\}', '\}' -replace "`r?`n", "\par`r`n"
+    $licenseBody = $combinedLicenseText -replace '\\', '\\' -replace '\{', '\{' -replace '\}', '\}' -replace "`r?`n", "\par`r`n"
     $rtfContent = "{\rtf1\ansi\deff0{\fonttbl{\f0 Segoe UI;}}\f0\fs20 $licenseBody}"
     Set-Content -Path $licenseRtf -Value $rtfContent -Encoding Ascii
 

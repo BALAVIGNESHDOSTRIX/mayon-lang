@@ -408,6 +408,7 @@ fn compile_frontend(
     (typed, warnings, vreport, hir.imports)
 }
 
+#[cfg(feature = "mvm")]
 fn run_mync_file(path: &str, release_override: Option<bool>, verbose: bool) {
     let ret = mayon_mvm::run_file(Path::new(path), release_override).unwrap_or_else(|e| {
         eprintln!("mvm error in '{}': {}", path, e);
@@ -418,6 +419,15 @@ fn run_mync_file(path: &str, release_override: Option<bool>, verbose: bool) {
     }
 }
 
+#[cfg(not(feature = "mvm"))]
+fn run_mync_file(_path: &str, _release_override: Option<bool>, _verbose: bool) {
+    eprintln!(
+        "error: running .mync bundles requires the 'mvm' feature (rebuild with --features mvm). See crates/mayon-mvm/LICENSE."
+    );
+    process::exit(1);
+}
+
+#[cfg(feature = "mvm")]
 fn inspect_mync_file(path: &str) {
     let bundle = mayon_mvm::read_bundle_file(Path::new(path)).unwrap_or_else(|e| {
         eprintln!("mvm error in '{}': {}", path, e);
@@ -445,6 +455,14 @@ fn inspect_mync_file(path: &str) {
     } else {
         println!("Exports:          {}", exports.join(", "));
     }
+}
+
+#[cfg(not(feature = "mvm"))]
+fn inspect_mync_file(_path: &str) {
+    eprintln!(
+        "error: inspecting .mync bundles requires the 'mvm' feature (rebuild with --features mvm). See crates/mayon-mvm/LICENSE."
+    );
+    process::exit(1);
 }
 
 fn run_file(path: &str, release: bool, verbose: bool) {
@@ -675,23 +693,33 @@ fn main() {
                 .unwrap_or("out");
 
             if portable {
-                let out_file = positional
-                    .get(1)
-                    .map(|s| (*s).to_string())
-                    .unwrap_or_else(|| format!("target/{}.mync", stem));
-                let size = mayon_mvm::write_bundle_file(
-                    Path::new(&out_file),
-                    &typed,
-                    stem,
-                    env!("CARGO_PKG_VERSION"),
-                    true,
-                )
-                .unwrap_or_else(|e| {
-                    eprintln!("error building '{}': {}", out_file, e);
+                #[cfg(feature = "mvm")]
+                {
+                    let out_file = positional
+                        .get(1)
+                        .map(|s| (*s).to_string())
+                        .unwrap_or_else(|| format!("target/{}.mync", stem));
+                    let size = mayon_mvm::write_bundle_file(
+                        Path::new(&out_file),
+                        &typed,
+                        stem,
+                        env!("CARGO_PKG_VERSION"),
+                        true,
+                    )
+                    .unwrap_or_else(|e| {
+                        eprintln!("error building '{}': {}", out_file, e);
+                        process::exit(1);
+                    });
+                    println!("built portable MVM bundle: {} ({} bytes)", out_file, size);
+                    return;
+                }
+                #[cfg(not(feature = "mvm"))]
+                {
+                    eprintln!(
+                        "error: 'mayon build --portable' requires the 'mvm' feature (rebuild with --features mvm). See crates/mayon-mvm/LICENSE."
+                    );
                     process::exit(1);
-                });
-                println!("built portable MVM bundle: {} ({} bytes)", out_file, size);
-                return;
+                }
             }
 
             let out_file = positional
@@ -1054,42 +1082,52 @@ fn main() {
             );
         }
         "migrate" => {
-            let in_py = args.get(2).unwrap_or_else(|| {
-                eprintln!("error: missing <in.py> argument");
-                process::exit(1);
-            });
-            let out_myn = args.get(3).unwrap_or_else(|| {
-                eprintln!("error: missing <out.myn> argument");
-                process::exit(1);
-            });
-            let py_src = read_file(in_py);
-            let res = mayon_migrate::migrate_python(&py_src);
-            if let Some(parent) = Path::new(out_myn).parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = fs::create_dir_all(parent);
+            #[cfg(feature = "migrate")]
+            {
+                let in_py = args.get(2).unwrap_or_else(|| {
+                    eprintln!("error: missing <in.py> argument");
+                    process::exit(1);
+                });
+                let out_myn = args.get(3).unwrap_or_else(|| {
+                    eprintln!("error: missing <out.myn> argument");
+                    process::exit(1);
+                });
+                let py_src = read_file(in_py);
+                let res = mayon_migrate::migrate_python(&py_src);
+                if let Some(parent) = Path::new(out_myn).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = fs::create_dir_all(parent);
+                    }
                 }
+                fs::write(out_myn, &res.mayon_code).unwrap_or_else(|e| {
+                    eprintln!("error writing '{}': {}", out_myn, e);
+                    process::exit(1);
+                });
+                let report_path = Path::new(out_myn)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("migration-report.md");
+                fs::write(&report_path, &res.report_md).unwrap_or_else(|e| {
+                    eprintln!("error writing '{}': {}", report_path.display(), e);
+                    process::exit(1);
+                });
+                println!(
+                    "migrated '{}' -> '{}' (static: {}, dyn: {}, report: {})",
+                    in_py,
+                    out_myn,
+                    res.static_fns,
+                    res.dyn_fns,
+                    report_path.display()
+                );
             }
-            fs::write(out_myn, &res.mayon_code).unwrap_or_else(|e| {
-                eprintln!("error writing '{}': {}", out_myn, e);
+            #[cfg(not(feature = "migrate"))]
+            {
+                eprintln!(
+                    "error: 'mayon migrate' requires the 'migrate' feature (rebuild with --features migrate). See crates/mayon-migrate/LICENSE."
+                );
                 process::exit(1);
-            });
-            let report_path = Path::new(out_myn)
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .join("migration-report.md");
-            fs::write(&report_path, &res.report_md).unwrap_or_else(|e| {
-                eprintln!("error writing '{}': {}", report_path.display(), e);
-                process::exit(1);
-            });
-            println!(
-                "migrated '{}' -> '{}' (static: {}, dyn: {}, report: {})",
-                in_py,
-                out_myn,
-                res.static_fns,
-                res.dyn_fns,
-                report_path.display()
-            );
+            }
         }
         "fmt" => {
             let path = args.get(2).unwrap_or_else(|| {
@@ -1158,6 +1196,7 @@ mod tests {
         assert!(!typed.functions.is_empty());
     }
 
+    #[cfg(feature = "mvm")]
     #[test]
     fn test_portable_mync_build_and_run_example() {
         let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
