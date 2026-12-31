@@ -10,6 +10,7 @@ on:
 jobs:
   build-and-test:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: windows-latest
@@ -46,7 +47,7 @@ jobs:
         run: cargo test --workspace
 
       - name: Build release compiler
-        run: cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt
+        run: cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt --features mayon-driver/proprietary
 
       - name: Smoke test examples, standalone build, and MVM
         run: |
