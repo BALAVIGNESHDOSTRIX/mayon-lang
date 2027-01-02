@@ -147,6 +147,7 @@ pub enum HirExpr {
     NoneLit(Span),
     Var(String, Span),
     ListLit(Vec<HirExpr>, Span),
+    DictLit(Vec<(HirExpr, HirExpr)>, Span),
     Index {
         target: Box<HirExpr>,
         index: Box<HirExpr>,
@@ -552,6 +553,13 @@ fn lower_expr(expr: &Expr) -> HirExpr {
         Expr::NoneLit(s) => HirExpr::NoneLit(*s),
         Expr::Var(v, s) => HirExpr::Var(v.clone(), *s),
         Expr::ListLit(elems, s) => HirExpr::ListLit(elems.iter().map(lower_expr).collect(), *s),
+        Expr::DictLit(entries, s) => HirExpr::DictLit(
+            entries
+                .iter()
+                .map(|(k, v)| (lower_expr(k), lower_expr(v)))
+                .collect(),
+            *s,
+        ),
         Expr::Index {
             target,
             index,

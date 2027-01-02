@@ -141,7 +141,7 @@ $mvmLicenseText
 
     $wxsPath = Join-Path $PSScriptRoot "mayon.wxs"
     $wixobjPath = Join-Path $stageDir "mayon.wixobj"
-    $msiOut = Join-Path $repoRoot "target\mayon-0.2.0-x64.msi"
+    $msiOut = Join-Path $repoRoot "target\mayon-0.3.0-x64.msi"
 
     & $candle -arch x64 "-dStageDir=$stageDir" "-dLicenseRtf=$licenseRtf" -out $wixobjPath $wxsPath
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

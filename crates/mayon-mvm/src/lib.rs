@@ -1,26 +1,53 @@
 //! Mayon Virtual Machine (MVM) portable `.mync` bundle codec and JIT execution engine.
 
+pub mod cache;
+pub mod host;
+pub use cache::{
+    clear_cache, default_cache_dir, list_cache_entries, CacheEntryInfo, CacheKey, CacheStats,
+    MvmEngine, MVM_RT_ABI_VERSION,
+};
+pub use host::{AppRunResult, AppStatus, HostOptions, MvmHost};
+
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::Path;
 
+use flate2::read::ZlibDecoder;
+use flate2::write::ZlibEncoder;
+use flate2::Compression;
 use mayon_lexer::Span;
 use mayon_parser::{BinOp, Ownership, UnaryOp};
 use mayon_typeck::{
     ExternalFn, Ty, TypedContract, TypedEnum, TypedExpr, TypedExprKind, TypedFn, TypedMatchArm,
     TypedPattern, TypedProgram, TypedStmt, TypedStruct,
 };
+use sha2::{Digest, Sha256};
 
 /// Magic header bytes identifying a portable Mayon bytecode/IR bundle (`.mync`).
 pub const MVM_MAGIC: [u8; 4] = *b"MYNC";
 
-/// Current `.mync` binary format version.
-pub const MVM_FORMAT_VERSION: u16 = 1;
+/// Current `.mync` binary format version (v2).
+pub const MVM_FORMAT_VERSION: u16 = 2;
+
+/// Legacy `.mync` binary format version (v1).
+pub const MVM_FORMAT_VERSION_V1: u16 = 1;
 
 /// Flag bit indicating the bundle should run with release-level JIT optimizations by default.
 pub const FLAG_RELEASE_OPT: u16 = 1 << 0;
 
-const HEADER_SIZE: usize = 4 + 2 + 2 + 8;
+/// Flag bit indicating the payload is zlib-compressed.
+pub const FLAG_COMPRESSED: u16 = 1 << 1;
+
+/// Flag bit indicating source spans were stripped from the bundle.
+pub const FLAG_STRIP_SPANS: u16 = 1 << 2;
+
+/// Flag bit indicating strings are stored in a deduplicated string table.
+pub const FLAG_STRING_TABLE: u16 = 1 << 3;
+
+const HEADER_SIZE_V1: usize = 4 + 2 + 2 + 8;
+const HEADER_SIZE_V2: usize = 4 + 2 + 2 + 32;
 
 /// Error returned when encoding, decoding, verifying, or executing an `.mync` bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,8 +67,39 @@ pub struct MvmHeader {
     pub version: u16,
     pub flags: u16,
     pub checksum: u64,
+    pub sha256: Option<[u8; 32]>,
     pub app_name: String,
     pub compiler_version: String,
+}
+
+/// Options controlling `.mync` bundle encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncodeOptions {
+    pub release_opt: bool,
+    pub compress: bool,
+    pub strip_spans: bool,
+    pub intern_strings: bool,
+}
+
+impl Default for EncodeOptions {
+    fn default() -> Self {
+        Self {
+            release_opt: false,
+            compress: true,
+            strip_spans: false,
+            intern_strings: true,
+        }
+    }
+}
+
+/// Formats a 32-byte SHA-256 digest as lowercase hexadecimal.
+pub fn sha256_hex(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
 }
 
 /// Decoded portable `.mync` bundle ready for MVM execution or inspection.
@@ -61,12 +119,32 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Encodes a verified [`TypedProgram`] into a portable `.mync` binary bundle.
+/// Encodes a verified [`TypedProgram`] into a portable `.mync` v2 binary bundle
+/// using default v2 options (zlib compression + string interning).
 pub fn encode_bundle(
     program: &TypedProgram,
     app_name: &str,
     compiler_version: &str,
     release_opt: bool,
+) -> Result<Vec<u8>, MvmError> {
+    encode_bundle_with_options(
+        program,
+        app_name,
+        compiler_version,
+        EncodeOptions {
+            release_opt,
+            ..EncodeOptions::default()
+        },
+    )
+}
+
+/// Encodes a verified [`TypedProgram`] into a portable `.mync` v2 binary bundle
+/// with explicit [`EncodeOptions`].
+pub fn encode_bundle_with_options(
+    program: &TypedProgram,
+    app_name: &str,
+    compiler_version: &str,
+    opts: EncodeOptions,
 ) -> Result<Vec<u8>, MvmError> {
     if !program.externals.is_empty() {
         return Err(MvmError(
@@ -76,29 +154,70 @@ pub fn encode_bundle(
         ));
     }
 
-    let mut payload = Vec::new();
-    write_str(&mut payload, app_name)?;
-    write_str(&mut payload, compiler_version)?;
-    write_program(&mut payload, program)?;
+    let mut writer = Writer::new(opts.strip_spans, opts.intern_strings);
+    writer.write_str(app_name)?;
+    writer.write_str(compiler_version)?;
+    writer.write_program(program)?;
 
-    let checksum = fnv1a_64(&payload);
-    let flags = if release_opt { FLAG_RELEASE_OPT } else { 0 };
+    let raw_payload = if opts.intern_strings {
+        let mut combined = Vec::new();
+        let count = u32::try_from(writer.strings.len())
+            .map_err(|_| MvmError("string table exceeds u32 max entries".to_string()))?;
+        combined.extend_from_slice(&count.to_le_bytes());
+        for s in &writer.strings {
+            let len = u32::try_from(s.len())
+                .map_err(|_| MvmError(format!("string exceeds u32 max length ({} bytes)", s.len())))?;
+            combined.extend_from_slice(&len.to_le_bytes());
+            combined.extend_from_slice(s.as_bytes());
+        }
+        combined.extend_from_slice(&writer.buf);
+        combined
+    } else {
+        writer.buf
+    };
 
-    let mut out = Vec::with_capacity(HEADER_SIZE + payload.len());
+    let final_payload = if opts.compress {
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(&raw_payload)
+            .map_err(|e| MvmError(format!("failed to compress .mync bundle: {}", e)))?;
+        encoder
+            .finish()
+            .map_err(|e| MvmError(format!("failed to finalize compressed .mync bundle: {}", e)))?
+    } else {
+        raw_payload
+    };
+
+    let digest: [u8; 32] = Sha256::digest(&final_payload).into();
+    let mut flags = 0u16;
+    if opts.release_opt {
+        flags |= FLAG_RELEASE_OPT;
+    }
+    if opts.compress {
+        flags |= FLAG_COMPRESSED;
+    }
+    if opts.strip_spans {
+        flags |= FLAG_STRIP_SPANS;
+    }
+    if opts.intern_strings {
+        flags |= FLAG_STRING_TABLE;
+    }
+
+    let mut out = Vec::with_capacity(HEADER_SIZE_V2 + final_payload.len());
     out.extend_from_slice(&MVM_MAGIC);
     out.extend_from_slice(&MVM_FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&flags.to_le_bytes());
-    out.extend_from_slice(&checksum.to_le_bytes());
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&digest);
+    out.extend_from_slice(&final_payload);
     Ok(out)
 }
 
-/// Decodes and verifies a `.mync` binary bundle from raw bytes.
+/// Decodes and verifies a `.mync` binary bundle (v1 or v2) from raw bytes.
 pub fn decode_bundle(bytes: &[u8]) -> Result<MvmBundle, MvmError> {
-    if bytes.len() < HEADER_SIZE {
+    if bytes.len() < 8 {
         return Err(MvmError(format!(
             "invalid .mync bundle: expected at least {} header bytes, got {}",
-            HEADER_SIZE,
+            HEADER_SIZE_V2,
             bytes.len()
         )));
     }
@@ -109,48 +228,141 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<MvmBundle, MvmError> {
     }
 
     let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != MVM_FORMAT_VERSION {
-        return Err(MvmError(format!(
-            "unsupported .mync format version {} (supported: {})",
-            version, MVM_FORMAT_VERSION
-        )));
-    }
-
     let flags = u16::from_le_bytes([bytes[6], bytes[7]]);
-    let expected_checksum = u64::from_le_bytes([
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
-    ]);
 
-    let payload = &bytes[HEADER_SIZE..];
-    let actual_checksum = fnv1a_64(payload);
-    if actual_checksum != expected_checksum {
-        return Err(MvmError(format!(
-            "corrupted .mync bundle: checksum mismatch (expected 0x{:016x}, got 0x{:016x})",
-            expected_checksum, actual_checksum
-        )));
+    match version {
+        MVM_FORMAT_VERSION_V1 => {
+            if bytes.len() < HEADER_SIZE_V1 {
+                return Err(MvmError(format!(
+                    "invalid .mync bundle: expected at least {} header bytes, got {}",
+                    HEADER_SIZE_V1,
+                    bytes.len()
+                )));
+            }
+            let expected_checksum = u64::from_le_bytes([
+                bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+                bytes[15],
+            ]);
+            let payload = &bytes[HEADER_SIZE_V1..];
+            let actual_checksum = fnv1a_64(payload);
+            if actual_checksum != expected_checksum {
+                return Err(MvmError(format!(
+                    "corrupted .mync bundle: checksum mismatch (expected 0x{:016x}, got 0x{:016x})",
+                    expected_checksum, actual_checksum
+                )));
+            }
+
+            let mut reader = Reader::new(payload, false, None);
+            let app_name = reader.read_str()?;
+            let compiler_version = reader.read_str()?;
+            let program = reader.read_program()?;
+            if !reader.is_empty() {
+                return Err(MvmError(format!(
+                    "corrupted .mync bundle: {} unexpected trailing byte(s)",
+                    reader.remaining()
+                )));
+            }
+
+            Ok(MvmBundle {
+                header: MvmHeader {
+                    version,
+                    flags,
+                    checksum: expected_checksum,
+                    sha256: None,
+                    app_name,
+                    compiler_version,
+                },
+                program,
+            })
+        }
+        MVM_FORMAT_VERSION => {
+            if bytes.len() < HEADER_SIZE_V2 {
+                return Err(MvmError(format!(
+                    "invalid .mync bundle: expected at least {} header bytes, got {}",
+                    HEADER_SIZE_V2,
+                    bytes.len()
+                )));
+            }
+            let mut expected_sha256 = [0u8; 32];
+            expected_sha256.copy_from_slice(&bytes[8..40]);
+            let payload = &bytes[HEADER_SIZE_V2..];
+            let actual_sha256: [u8; 32] = Sha256::digest(payload).into();
+            if actual_sha256 != expected_sha256 {
+                return Err(MvmError(format!(
+                    "corrupted .mync bundle: checksum mismatch (expected {}, got {})",
+                    sha256_hex(&expected_sha256),
+                    sha256_hex(&actual_sha256)
+                )));
+            }
+
+            let decompressed: Vec<u8>;
+            let raw_payload: &[u8] = if (flags & FLAG_COMPRESSED) != 0 {
+                let mut decoder = ZlibDecoder::new(payload);
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out).map_err(|e| {
+                    MvmError(format!("corrupted .mync bundle: decompression failed: {}", e))
+                })?;
+                decompressed = out;
+                &decompressed
+            } else {
+                payload
+            };
+
+            let strip_spans = (flags & FLAG_STRIP_SPANS) != 0;
+            let mut reader = Reader::new(raw_payload, strip_spans, None);
+            if (flags & FLAG_STRING_TABLE) != 0 {
+                let count = reader.read_u32()? as usize;
+                if count > reader.remaining() {
+                    return Err(MvmError(
+                        "corrupted .mync bundle: string table count exceeds remaining payload"
+                            .to_string(),
+                    ));
+                }
+                let mut table = Vec::with_capacity(count);
+                for _ in 0..count {
+                    table.push(reader.read_raw_str()?);
+                }
+                reader.string_table = Some(table);
+            }
+
+            let app_name = reader.read_str()?;
+            let compiler_version = reader.read_str()?;
+            let program = reader.read_program()?;
+            if !reader.is_empty() {
+                return Err(MvmError(format!(
+                    "corrupted .mync bundle: {} unexpected trailing byte(s)",
+                    reader.remaining()
+                )));
+            }
+
+            let checksum = u64::from_le_bytes([
+                expected_sha256[0],
+                expected_sha256[1],
+                expected_sha256[2],
+                expected_sha256[3],
+                expected_sha256[4],
+                expected_sha256[5],
+                expected_sha256[6],
+                expected_sha256[7],
+            ]);
+
+            Ok(MvmBundle {
+                header: MvmHeader {
+                    version,
+                    flags,
+                    checksum,
+                    sha256: Some(expected_sha256),
+                    app_name,
+                    compiler_version,
+                },
+                program,
+            })
+        }
+        other => Err(MvmError(format!(
+            "unsupported .mync format version {} (supported: 1..={})",
+            other, MVM_FORMAT_VERSION
+        ))),
     }
-
-    let mut reader = Reader::new(payload);
-    let app_name = reader.read_str()?;
-    let compiler_version = reader.read_str()?;
-    let program = reader.read_program()?;
-    if !reader.is_empty() {
-        return Err(MvmError(format!(
-            "corrupted .mync bundle: {} unexpected trailing byte(s)",
-            reader.remaining()
-        )));
-    }
-
-    Ok(MvmBundle {
-        header: MvmHeader {
-            version,
-            flags,
-            checksum: expected_checksum,
-            app_name,
-            compiler_version,
-        },
-        program,
-    })
 }
 
 /// Encodes `program` and writes it to `path`, creating parent directories if needed.
@@ -161,7 +373,27 @@ pub fn write_bundle_file(
     compiler_version: &str,
     release_opt: bool,
 ) -> Result<usize, MvmError> {
-    let bytes = encode_bundle(program, app_name, compiler_version, release_opt)?;
+    write_bundle_file_with_options(
+        path,
+        program,
+        app_name,
+        compiler_version,
+        EncodeOptions {
+            release_opt,
+            ..EncodeOptions::default()
+        },
+    )
+}
+
+/// Encodes `program` with explicit [`EncodeOptions`] and writes it to `path`.
+pub fn write_bundle_file_with_options(
+    path: &Path,
+    program: &TypedProgram,
+    app_name: &str,
+    compiler_version: &str,
+    opts: EncodeOptions,
+) -> Result<usize, MvmError> {
+    let bytes = encode_bundle_with_options(program, app_name, compiler_version, opts)?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -201,459 +433,509 @@ pub fn run_file(path: &Path, release_override: Option<bool>) -> Result<i64, MvmE
 // Deterministic little-endian binary writer
 // ---------------------------------------------------------------------------
 
-fn write_u8(buf: &mut Vec<u8>, v: u8) {
-    buf.push(v);
+struct Writer {
+    buf: Vec<u8>,
+    strip_spans: bool,
+    intern_strings: bool,
+    strings: Vec<String>,
+    string_map: HashMap<String, u32>,
 }
 
-fn write_bool(buf: &mut Vec<u8>, v: bool) {
-    buf.push(if v { 1 } else { 0 });
-}
-
-fn write_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_u64(buf: &mut Vec<u8>, v: u64) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_i64(buf: &mut Vec<u8>, v: i64) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_f64(buf: &mut Vec<u8>, v: f64) {
-    buf.extend_from_slice(&v.to_le_bytes());
-}
-
-fn write_usize(buf: &mut Vec<u8>, v: usize) {
-    write_u64(buf, v as u64);
-}
-
-fn write_str(buf: &mut Vec<u8>, s: &str) -> Result<(), MvmError> {
-    let len = u32::try_from(s.len())
-        .map_err(|_| MvmError(format!("string exceeds u32 max length ({} bytes)", s.len())))?;
-    write_u32(buf, len);
-    buf.extend_from_slice(s.as_bytes());
-    Ok(())
-}
-
-fn write_vec<T, F>(buf: &mut Vec<u8>, items: &[T], mut f: F) -> Result<(), MvmError>
-where
-    F: FnMut(&mut Vec<u8>, &T) -> Result<(), MvmError>,
-{
-    write_usize(buf, items.len());
-    for item in items {
-        f(buf, item)?;
-    }
-    Ok(())
-}
-
-fn write_opt<T, F>(buf: &mut Vec<u8>, opt: Option<&T>, mut f: F) -> Result<(), MvmError>
-where
-    F: FnMut(&mut Vec<u8>, &T) -> Result<(), MvmError>,
-{
-    match opt {
-        None => write_u8(buf, 0),
-        Some(v) => {
-            write_u8(buf, 1);
-            f(buf, v)?;
+impl Writer {
+    fn new(strip_spans: bool, intern_strings: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            strip_spans,
+            intern_strings,
+            strings: Vec::new(),
+            string_map: HashMap::new(),
         }
     }
-    Ok(())
-}
 
-fn write_span(buf: &mut Vec<u8>, span: Span) {
-    write_usize(buf, span.start);
-    write_usize(buf, span.end);
-    write_usize(buf, span.line);
-    write_usize(buf, span.col);
-}
-
-fn write_ownership(buf: &mut Vec<u8>, own: Ownership) {
-    let tag = match own {
-        Ownership::Default => 0,
-        Ownership::Own => 1,
-        Ownership::Ref => 2,
-        Ownership::MutRef => 3,
-    };
-    write_u8(buf, tag);
-}
-
-fn write_unary_op(buf: &mut Vec<u8>, op: UnaryOp) {
-    let tag = match op {
-        UnaryOp::Neg => 0,
-        UnaryOp::Not => 1,
-    };
-    write_u8(buf, tag);
-}
-
-fn write_bin_op(buf: &mut Vec<u8>, op: BinOp) {
-    let tag = match op {
-        BinOp::Add => 0,
-        BinOp::Sub => 1,
-        BinOp::Mul => 2,
-        BinOp::Div => 3,
-        BinOp::Mod => 4,
-        BinOp::Eq => 5,
-        BinOp::Ne => 6,
-        BinOp::Lt => 7,
-        BinOp::Le => 8,
-        BinOp::Gt => 9,
-        BinOp::Ge => 10,
-        BinOp::And => 11,
-        BinOp::Or => 12,
-    };
-    write_u8(buf, tag);
-}
-
-fn write_ty(buf: &mut Vec<u8>, ty: &Ty) {
-    match ty {
-        Ty::I64 => write_u8(buf, 0),
-        Ty::F64 => write_u8(buf, 1),
-        Ty::Bool => write_u8(buf, 2),
-        Ty::Str => write_u8(buf, 3),
-        Ty::List(inner) => {
-            write_u8(buf, 4);
-            write_ty(buf, inner);
-        }
-        Ty::Dict(k, v) => {
-            write_u8(buf, 5);
-            write_ty(buf, k);
-            write_ty(buf, v);
-        }
-        Ty::Struct(id) => {
-            write_u8(buf, 6);
-            write_usize(buf, *id);
-        }
-        Ty::Enum(id) => {
-            write_u8(buf, 7);
-            write_usize(buf, *id);
-        }
-        Ty::Option(inner) => {
-            write_u8(buf, 8);
-            write_ty(buf, inner);
-        }
-        Ty::Result(ok, err) => {
-            write_u8(buf, 9);
-            write_ty(buf, ok);
-            write_ty(buf, err);
-        }
-        Ty::Task(inner) => {
-            write_u8(buf, 11);
-            write_ty(buf, inner);
-        }
-        Ty::Void => write_u8(buf, 10),
+    fn write_u8(&mut self, v: u8) {
+        self.buf.push(v);
     }
-}
 
-fn write_param(buf: &mut Vec<u8>, (name, own, ty): &(String, Ownership, Ty)) -> Result<(), MvmError> {
-    write_str(buf, name)?;
-    write_ownership(buf, *own);
-    write_ty(buf, ty);
-    Ok(())
-}
-
-fn write_contract(buf: &mut Vec<u8>, c: &TypedContract) -> Result<(), MvmError> {
-    match c {
-        TypedContract::Requires(expr, span) => {
-            write_u8(buf, 0);
-            write_expr(buf, expr)?;
-            write_span(buf, *span);
-        }
-        TypedContract::Ensures(expr, span) => {
-            write_u8(buf, 1);
-            write_expr(buf, expr)?;
-            write_span(buf, *span);
-        }
+    fn write_bool(&mut self, v: bool) {
+        self.buf.push(if v { 1 } else { 0 });
     }
-    Ok(())
-}
 
-fn write_pattern(buf: &mut Vec<u8>, pat: &TypedPattern) -> Result<(), MvmError> {
-    match pat {
-        TypedPattern::Wildcard => write_u8(buf, 0),
-        TypedPattern::Int(v) => {
-            write_u8(buf, 1);
-            write_i64(buf, *v);
-        }
-        TypedPattern::Bool(v) => {
-            write_u8(buf, 2);
-            write_bool(buf, *v);
-        }
-        TypedPattern::Str(s) => {
-            write_u8(buf, 3);
-            write_str(buf, s)?;
-        }
-        TypedPattern::Variant { tag, bindings } => {
-            write_u8(buf, 4);
-            write_usize(buf, *tag);
-            write_vec(buf, bindings, |b, (name, ty)| {
-                write_str(b, name)?;
-                write_ty(b, ty);
-                Ok(())
-            })?;
-        }
+    fn write_u32(&mut self, v: u32) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
-    Ok(())
-}
 
-fn write_stmt(buf: &mut Vec<u8>, stmt: &TypedStmt) -> Result<(), MvmError> {
-    match stmt {
-        TypedStmt::Let {
-            name,
-            ty,
-            value,
-            span,
-        } => {
-            write_u8(buf, 0);
-            write_str(buf, name)?;
-            write_ty(buf, ty);
-            write_expr(buf, value)?;
-            write_span(buf, *span);
+    fn write_u64(&mut self, v: u64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_i64(&mut self, v: i64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_f64(&mut self, v: f64) {
+        self.buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    fn write_str(&mut self, s: &str) -> Result<(), MvmError> {
+        if self.intern_strings {
+            if let Some(&idx) = self.string_map.get(s) {
+                self.write_u32(idx);
+                return Ok(());
+            }
+            let idx = u32::try_from(self.strings.len())
+                .map_err(|_| MvmError("string table exceeds u32 max entries".to_string()))?;
+            let owned = s.to_string();
+            self.string_map.insert(owned.clone(), idx);
+            self.strings.push(owned);
+            self.write_u32(idx);
+            return Ok(());
         }
-        TypedStmt::Assign {
-            target,
-            value,
-            span,
-        } => {
-            write_u8(buf, 1);
-            write_str(buf, target)?;
-            write_expr(buf, value)?;
-            write_span(buf, *span);
+        let len = u32::try_from(s.len())
+            .map_err(|_| MvmError(format!("string exceeds u32 max length ({} bytes)", s.len())))?;
+        self.write_u32(len);
+        self.buf.extend_from_slice(s.as_bytes());
+        Ok(())
+    }
+
+    fn write_vec<T, F>(&mut self, items: &[T], mut f: F) -> Result<(), MvmError>
+    where
+        F: FnMut(&mut Self, &T) -> Result<(), MvmError>,
+    {
+        self.write_usize(items.len());
+        for item in items {
+            f(self, item)?;
         }
-        TypedStmt::FieldAssign {
-            target,
-            struct_id,
-            field_idx,
-            value,
-            span,
-        } => {
-            write_u8(buf, 2);
-            write_expr(buf, target)?;
-            write_usize(buf, *struct_id);
-            write_usize(buf, *field_idx);
-            write_expr(buf, value)?;
-            write_span(buf, *span);
+        Ok(())
+    }
+
+    fn write_opt<T, F>(&mut self, opt: Option<&T>, mut f: F) -> Result<(), MvmError>
+    where
+        F: FnMut(&mut Self, &T) -> Result<(), MvmError>,
+    {
+        match opt {
+            None => self.write_u8(0),
+            Some(v) => {
+                self.write_u8(1);
+                f(self, v)?;
+            }
         }
-        TypedStmt::IndexAssign {
-            target,
-            index,
-            value,
-            bounds_checked,
-            span,
-        } => {
-            write_u8(buf, 3);
-            write_expr(buf, target)?;
-            write_expr(buf, index)?;
-            write_expr(buf, value)?;
-            write_bool(buf, *bounds_checked);
-            write_span(buf, *span);
+        Ok(())
+    }
+
+    fn write_span(&mut self, span: Span) {
+        if self.strip_spans {
+            return;
         }
-        TypedStmt::Break(label, span) => {
-            write_u8(buf, 4);
-            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
-            write_span(buf, *span);
-        }
-        TypedStmt::Continue(label, span) => {
-            write_u8(buf, 5);
-            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
-            write_span(buf, *span);
-        }
-        TypedStmt::Return { value, span } => {
-            write_u8(buf, 6);
-            write_opt(buf, value.as_ref(), write_expr)?;
-            write_span(buf, *span);
-        }
-        TypedStmt::If {
-            cond,
-            then_body,
-            else_body,
-            span,
-        } => {
-            write_u8(buf, 7);
-            write_expr(buf, cond)?;
-            write_vec(buf, then_body, write_stmt)?;
-            write_vec(buf, else_body, write_stmt)?;
-            write_span(buf, *span);
-        }
-        TypedStmt::While {
-            label,
-            cond,
-            body,
-            span,
-        } => {
-            write_u8(buf, 8);
-            write_opt(buf, label.as_ref(), |b, s| write_str(b, s))?;
-            write_expr(buf, cond)?;
-            write_vec(buf, body, write_stmt)?;
-            write_span(buf, *span);
-        }
-        TypedStmt::Match {
-            scrutinee,
-            arms,
-            span,
-        } => {
-            write_u8(buf, 9);
-            write_expr(buf, scrutinee)?;
-            write_vec(buf, arms, |b, arm| {
-                write_pattern(b, &arm.pattern)?;
-                write_vec(b, &arm.body, write_stmt)?;
-                write_span(b, arm.span);
-                Ok(())
-            })?;
-            write_span(buf, *span);
-        }
-        TypedStmt::ExprStmt { expr, span } => {
-            write_u8(buf, 10);
-            write_expr(buf, expr)?;
-            write_span(buf, *span);
+        self.write_usize(span.start);
+        self.write_usize(span.end);
+        self.write_usize(span.line);
+        self.write_usize(span.col);
+    }
+
+    fn write_ownership(&mut self, own: Ownership) {
+        let tag = match own {
+            Ownership::Default => 0,
+            Ownership::Own => 1,
+            Ownership::Ref => 2,
+            Ownership::MutRef => 3,
+        };
+        self.write_u8(tag);
+    }
+
+    fn write_unary_op(&mut self, op: UnaryOp) {
+        let tag = match op {
+            UnaryOp::Neg => 0,
+            UnaryOp::Not => 1,
+            UnaryOp::BitNot => 2,
+        };
+        self.write_u8(tag);
+    }
+
+    fn write_bin_op(&mut self, op: BinOp) {
+        let tag = match op {
+            BinOp::Add => 0,
+            BinOp::Sub => 1,
+            BinOp::Mul => 2,
+            BinOp::Div => 3,
+            BinOp::Mod => 4,
+            BinOp::Eq => 5,
+            BinOp::Ne => 6,
+            BinOp::Lt => 7,
+            BinOp::Le => 8,
+            BinOp::Gt => 9,
+            BinOp::Ge => 10,
+            BinOp::And => 11,
+            BinOp::Or => 12,
+            BinOp::BitAnd => 13,
+            BinOp::BitOr => 14,
+            BinOp::BitXor => 15,
+            BinOp::Shl => 16,
+            BinOp::Shr => 17,
+        };
+        self.write_u8(tag);
+    }
+
+    fn write_ty(&mut self, ty: &Ty) {
+        match ty {
+            Ty::I64 => self.write_u8(0),
+            Ty::F64 => self.write_u8(1),
+            Ty::Bool => self.write_u8(2),
+            Ty::Str => self.write_u8(3),
+            Ty::List(inner) => {
+                self.write_u8(4);
+                self.write_ty(inner);
+            }
+            Ty::Dict(k, v) => {
+                self.write_u8(5);
+                self.write_ty(k);
+                self.write_ty(v);
+            }
+            Ty::Struct(id) => {
+                self.write_u8(6);
+                self.write_usize(*id);
+            }
+            Ty::Enum(id) => {
+                self.write_u8(7);
+                self.write_usize(*id);
+            }
+            Ty::Option(inner) => {
+                self.write_u8(8);
+                self.write_ty(inner);
+            }
+            Ty::Result(ok, err) => {
+                self.write_u8(9);
+                self.write_ty(ok);
+                self.write_ty(err);
+            }
+            Ty::Task(inner) => {
+                self.write_u8(11);
+                self.write_ty(inner);
+            }
+            Ty::Void => self.write_u8(10),
         }
     }
-    Ok(())
-}
 
-fn write_expr(buf: &mut Vec<u8>, expr: &TypedExpr) -> Result<(), MvmError> {
-    match &expr.kind {
-        TypedExprKind::Int(v) => {
-            write_u8(buf, 0);
-            write_i64(buf, *v);
-        }
-        TypedExprKind::Float(v) => {
-            write_u8(buf, 1);
-            write_f64(buf, *v);
-        }
-        TypedExprKind::Bool(v) => {
-            write_u8(buf, 2);
-            write_bool(buf, *v);
-        }
-        TypedExprKind::Str(s) => {
-            write_u8(buf, 3);
-            write_str(buf, s)?;
-        }
-        TypedExprKind::Var(v) => {
-            write_u8(buf, 4);
-            write_str(buf, v)?;
-        }
-        TypedExprKind::ListLit(elems) => {
-            write_u8(buf, 5);
-            write_vec(buf, elems, write_expr)?;
-        }
-        TypedExprKind::Index {
-            target,
-            index,
-            bounds_checked,
-        } => {
-            write_u8(buf, 6);
-            write_expr(buf, target)?;
-            write_expr(buf, index)?;
-            write_bool(buf, *bounds_checked);
-        }
-        TypedExprKind::MethodCall {
-            target,
-            method,
-            args,
-        } => {
-            write_u8(buf, 7);
-            write_expr(buf, target)?;
-            write_str(buf, method)?;
-            write_vec(buf, args, write_expr)?;
-        }
-        TypedExprKind::StructInit { struct_id, args } => {
-            write_u8(buf, 8);
-            write_usize(buf, *struct_id);
-            write_vec(buf, args, write_expr)?;
-        }
-        TypedExprKind::EnumInit { tag, args } => {
-            write_u8(buf, 9);
-            write_usize(buf, *tag);
-            write_vec(buf, args, write_expr)?;
-        }
-        TypedExprKind::FieldAccess {
-            target,
-            struct_id,
-            field_idx,
-        } => {
-            write_u8(buf, 10);
-            write_expr(buf, target)?;
-            write_usize(buf, *struct_id);
-            write_usize(buf, *field_idx);
-        }
-        TypedExprKind::Unary { op, expr: inner } => {
-            write_u8(buf, 11);
-            write_unary_op(buf, *op);
-            write_expr(buf, inner)?;
-        }
-        TypedExprKind::Binary { op, lhs, rhs } => {
-            write_u8(buf, 12);
-            write_bin_op(buf, *op);
-            write_expr(buf, lhs)?;
-            write_expr(buf, rhs)?;
-        }
-        TypedExprKind::Call { callee, args } => {
-            write_u8(buf, 13);
-            write_str(buf, callee)?;
-            write_vec(buf, args, write_expr)?;
-        }
-        TypedExprKind::Try { expr: inner } => {
-            write_u8(buf, 14);
-            write_expr(buf, inner)?;
-        }
-        TypedExprKind::FuncAddr(name) => {
-            write_u8(buf, 15);
-            write_str(buf, name)?;
-        }
-        TypedExprKind::AsyncCall { callee, args } => {
-            write_u8(buf, 16);
-            write_str(buf, callee)?;
-            write_vec(buf, args, write_expr)?;
-        }
-        TypedExprKind::Await(inner) => {
-            write_u8(buf, 17);
-            write_expr(buf, inner)?;
-        }
+    fn write_param(&mut self, (name, own, ty): &(String, Ownership, Ty)) -> Result<(), MvmError> {
+        self.write_str(name)?;
+        self.write_ownership(*own);
+        self.write_ty(ty);
+        Ok(())
     }
-    write_ty(buf, &expr.ty);
-    write_span(buf, expr.span);
-    Ok(())
-}
 
-fn write_program(buf: &mut Vec<u8>, program: &TypedProgram) -> Result<(), MvmError> {
-    write_vec(buf, &program.structs, |b, s| {
-        write_str(b, &s.name)?;
-        write_vec(b, &s.fields, |fb, (fname, fty)| {
-            write_str(fb, fname)?;
-            write_ty(fb, fty);
-            Ok(())
-        })
-    })?;
-    write_vec(buf, &program.enums, |b, e| {
-        write_str(b, &e.name)?;
-        write_vec(b, &e.variants, |vb, (vname, vtys)| {
-            write_str(vb, vname)?;
-            write_vec(vb, vtys, |tb, ty| {
-                write_ty(tb, ty);
+    fn write_contract(&mut self, c: &TypedContract) -> Result<(), MvmError> {
+        match c {
+            TypedContract::Requires(expr, span) => {
+                self.write_u8(0);
+                self.write_expr(expr)?;
+                self.write_span(*span);
+            }
+            TypedContract::Ensures(expr, span) => {
+                self.write_u8(1);
+                self.write_expr(expr)?;
+                self.write_span(*span);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_pattern(&mut self, pat: &TypedPattern) -> Result<(), MvmError> {
+        match pat {
+            TypedPattern::Wildcard => self.write_u8(0),
+            TypedPattern::Int(v) => {
+                self.write_u8(1);
+                self.write_i64(*v);
+            }
+            TypedPattern::Bool(v) => {
+                self.write_u8(2);
+                self.write_bool(*v);
+            }
+            TypedPattern::Str(s) => {
+                self.write_u8(3);
+                self.write_str(s)?;
+            }
+            TypedPattern::Variant { tag, bindings } => {
+                self.write_u8(4);
+                self.write_usize(*tag);
+                self.write_vec(bindings, |w, (name, ty)| {
+                    w.write_str(name)?;
+                    w.write_ty(ty);
+                    Ok(())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_stmt(&mut self, stmt: &TypedStmt) -> Result<(), MvmError> {
+        match stmt {
+            TypedStmt::Let {
+                name,
+                ty,
+                value,
+                span,
+            } => {
+                self.write_u8(0);
+                self.write_str(name)?;
+                self.write_ty(ty);
+                self.write_expr(value)?;
+                self.write_span(*span);
+            }
+            TypedStmt::Assign {
+                target,
+                value,
+                span,
+            } => {
+                self.write_u8(1);
+                self.write_str(target)?;
+                self.write_expr(value)?;
+                self.write_span(*span);
+            }
+            TypedStmt::FieldAssign {
+                target,
+                struct_id,
+                field_idx,
+                value,
+                span,
+            } => {
+                self.write_u8(2);
+                self.write_expr(target)?;
+                self.write_usize(*struct_id);
+                self.write_usize(*field_idx);
+                self.write_expr(value)?;
+                self.write_span(*span);
+            }
+            TypedStmt::IndexAssign {
+                target,
+                index,
+                value,
+                bounds_checked,
+                span,
+            } => {
+                self.write_u8(3);
+                self.write_expr(target)?;
+                self.write_expr(index)?;
+                self.write_expr(value)?;
+                self.write_bool(*bounds_checked);
+                self.write_span(*span);
+            }
+            TypedStmt::Break(label, span) => {
+                self.write_u8(4);
+                self.write_opt(label.as_ref(), |w, s| w.write_str(s))?;
+                self.write_span(*span);
+            }
+            TypedStmt::Continue(label, span) => {
+                self.write_u8(5);
+                self.write_opt(label.as_ref(), |w, s| w.write_str(s))?;
+                self.write_span(*span);
+            }
+            TypedStmt::Return { value, span } => {
+                self.write_u8(6);
+                self.write_opt(value.as_ref(), Self::write_expr)?;
+                self.write_span(*span);
+            }
+            TypedStmt::If {
+                cond,
+                then_body,
+                else_body,
+                span,
+            } => {
+                self.write_u8(7);
+                self.write_expr(cond)?;
+                self.write_vec(then_body, Self::write_stmt)?;
+                self.write_vec(else_body, Self::write_stmt)?;
+                self.write_span(*span);
+            }
+            TypedStmt::While {
+                label,
+                cond,
+                body,
+                span,
+            } => {
+                self.write_u8(8);
+                self.write_opt(label.as_ref(), |w, s| w.write_str(s))?;
+                self.write_expr(cond)?;
+                self.write_vec(body, Self::write_stmt)?;
+                self.write_span(*span);
+            }
+            TypedStmt::Match {
+                scrutinee,
+                arms,
+                span,
+            } => {
+                self.write_u8(9);
+                self.write_expr(scrutinee)?;
+                self.write_vec(arms, |w, arm| {
+                    w.write_pattern(&arm.pattern)?;
+                    w.write_vec(&arm.body, Self::write_stmt)?;
+                    w.write_span(arm.span);
+                    Ok(())
+                })?;
+                self.write_span(*span);
+            }
+            TypedStmt::ExprStmt { expr, span } => {
+                self.write_u8(10);
+                self.write_expr(expr)?;
+                self.write_span(*span);
+            }
+        }
+        Ok(())
+    }
+
+    fn write_expr(&mut self, expr: &TypedExpr) -> Result<(), MvmError> {
+        match &expr.kind {
+            TypedExprKind::Int(v) => {
+                self.write_u8(0);
+                self.write_i64(*v);
+            }
+            TypedExprKind::Float(v) => {
+                self.write_u8(1);
+                self.write_f64(*v);
+            }
+            TypedExprKind::Bool(v) => {
+                self.write_u8(2);
+                self.write_bool(*v);
+            }
+            TypedExprKind::Str(s) => {
+                self.write_u8(3);
+                self.write_str(s)?;
+            }
+            TypedExprKind::Var(v) => {
+                self.write_u8(4);
+                self.write_str(v)?;
+            }
+            TypedExprKind::ListLit(elems) => {
+                self.write_u8(5);
+                self.write_vec(elems, Self::write_expr)?;
+            }
+            TypedExprKind::Index {
+                target,
+                index,
+                bounds_checked,
+            } => {
+                self.write_u8(6);
+                self.write_expr(target)?;
+                self.write_expr(index)?;
+                self.write_bool(*bounds_checked);
+            }
+            TypedExprKind::MethodCall {
+                target,
+                method,
+                args,
+            } => {
+                self.write_u8(7);
+                self.write_expr(target)?;
+                self.write_str(method)?;
+                self.write_vec(args, Self::write_expr)?;
+            }
+            TypedExprKind::StructInit { struct_id, args } => {
+                self.write_u8(8);
+                self.write_usize(*struct_id);
+                self.write_vec(args, Self::write_expr)?;
+            }
+            TypedExprKind::EnumInit { tag, args } => {
+                self.write_u8(9);
+                self.write_usize(*tag);
+                self.write_vec(args, Self::write_expr)?;
+            }
+            TypedExprKind::FieldAccess {
+                target,
+                struct_id,
+                field_idx,
+            } => {
+                self.write_u8(10);
+                self.write_expr(target)?;
+                self.write_usize(*struct_id);
+                self.write_usize(*field_idx);
+            }
+            TypedExprKind::Unary { op, expr: inner } => {
+                self.write_u8(11);
+                self.write_unary_op(*op);
+                self.write_expr(inner)?;
+            }
+            TypedExprKind::Binary { op, lhs, rhs } => {
+                self.write_u8(12);
+                self.write_bin_op(*op);
+                self.write_expr(lhs)?;
+                self.write_expr(rhs)?;
+            }
+            TypedExprKind::Call { callee, args } => {
+                self.write_u8(13);
+                self.write_str(callee)?;
+                self.write_vec(args, Self::write_expr)?;
+            }
+            TypedExprKind::Try { expr: inner } => {
+                self.write_u8(14);
+                self.write_expr(inner)?;
+            }
+            TypedExprKind::FuncAddr(name) => {
+                self.write_u8(15);
+                self.write_str(name)?;
+            }
+            TypedExprKind::AsyncCall { callee, args } => {
+                self.write_u8(16);
+                self.write_str(callee)?;
+                self.write_vec(args, Self::write_expr)?;
+            }
+            TypedExprKind::Await(inner) => {
+                self.write_u8(17);
+                self.write_expr(inner)?;
+            }
+            TypedExprKind::DictLit(entries) => {
+                self.write_u8(18);
+                self.write_vec(entries, |w, (k, v)| {
+                    w.write_expr(k)?;
+                    w.write_expr(v)?;
+                    Ok(())
+                })?;
+            }
+        }
+        self.write_ty(&expr.ty);
+        self.write_span(expr.span);
+        Ok(())
+    }
+
+    fn write_program(&mut self, program: &TypedProgram) -> Result<(), MvmError> {
+        self.write_vec(&program.structs, |w, s| {
+            w.write_str(&s.name)?;
+            w.write_vec(&s.fields, |fw, (fname, fty)| {
+                fw.write_str(fname)?;
+                fw.write_ty(fty);
                 Ok(())
             })
-        })
-    })?;
-    write_vec(buf, &program.functions, |b, f| {
-        write_bool(b, f.exported);
-        write_bool(b, f.is_async);
-        write_str(b, &f.name)?;
-        write_vec(b, &f.params, write_param)?;
-        write_ty(b, &f.ret_type);
-        write_vec(b, &f.contracts, write_contract)?;
-        write_vec(b, &f.body, write_stmt)?;
-        write_span(b, f.span);
+        })?;
+        self.write_vec(&program.enums, |w, e| {
+            w.write_str(&e.name)?;
+            w.write_vec(&e.variants, |vw, (vname, vtys)| {
+                vw.write_str(vname)?;
+                vw.write_vec(vtys, |tw, ty| {
+                    tw.write_ty(ty);
+                    Ok(())
+                })
+            })
+        })?;
+        self.write_vec(&program.functions, |w, f| {
+            w.write_bool(f.exported);
+            w.write_bool(f.is_async);
+            w.write_str(&f.name)?;
+            w.write_vec(&f.params, Self::write_param)?;
+            w.write_ty(&f.ret_type);
+            w.write_vec(&f.contracts, Self::write_contract)?;
+            w.write_vec(&f.body, Self::write_stmt)?;
+            w.write_span(f.span);
+            Ok(())
+        })?;
+        self.write_vec(&program.externals, |w, ext| {
+            w.write_str(&ext.name)?;
+            w.write_vec(&ext.params, Self::write_param)?;
+            w.write_ty(&ext.ret_type);
+            w.write_vec(&ext.contracts, Self::write_contract)
+        })?;
         Ok(())
-    })?;
-    write_vec(buf, &program.externals, |b, ext| {
-        write_str(b, &ext.name)?;
-        write_vec(b, &ext.params, write_param)?;
-        write_ty(b, &ext.ret_type);
-        write_vec(b, &ext.contracts, write_contract)
-    })?;
-    Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -663,11 +945,18 @@ fn write_program(buf: &mut Vec<u8>, program: &TypedProgram) -> Result<(), MvmErr
 struct Reader<'a> {
     bytes: &'a [u8],
     pos: usize,
+    strip_spans: bool,
+    string_table: Option<Vec<String>>,
 }
 
 impl<'a> Reader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self { bytes, pos: 0 }
+    fn new(bytes: &'a [u8], strip_spans: bool, string_table: Option<Vec<String>>) -> Self {
+        Self {
+            bytes,
+            pos: 0,
+            strip_spans,
+            string_table,
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -744,12 +1033,27 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_str(&mut self) -> Result<String, MvmError> {
+    fn read_raw_str(&mut self) -> Result<String, MvmError> {
         let len = self.read_u32()? as usize;
         let bytes = self.take(len)?;
         std::str::from_utf8(bytes)
             .map(|s| s.to_string())
             .map_err(|e| MvmError(format!("corrupted .mync bundle: invalid UTF-8 string: {}", e)))
+    }
+
+    fn read_str(&mut self) -> Result<String, MvmError> {
+        if self.string_table.is_some() {
+            let idx = self.read_u32()? as usize;
+            let table = self.string_table.as_ref().unwrap();
+            return table.get(idx).cloned().ok_or_else(|| {
+                MvmError(format!(
+                    "corrupted .mync bundle: string table index {} out of bounds ({})",
+                    idx,
+                    table.len()
+                ))
+            });
+        }
+        self.read_raw_str()
     }
 
     fn read_vec<T, F>(&mut self, mut f: F) -> Result<Vec<T>, MvmError>
@@ -784,6 +1088,9 @@ impl<'a> Reader<'a> {
     }
 
     fn read_span(&mut self) -> Result<Span, MvmError> {
+        if self.strip_spans {
+            return Ok(Span::new(0, 0, 0, 0));
+        }
         Ok(Span::new(
             self.read_usize()?,
             self.read_usize()?,
@@ -809,6 +1116,7 @@ impl<'a> Reader<'a> {
         match self.read_u8()? {
             0 => Ok(UnaryOp::Neg),
             1 => Ok(UnaryOp::Not),
+            2 => Ok(UnaryOp::BitNot),
             other => Err(MvmError(format!(
                 "corrupted .mync bundle: invalid unary op tag {}",
                 other
@@ -831,6 +1139,11 @@ impl<'a> Reader<'a> {
             10 => Ok(BinOp::Ge),
             11 => Ok(BinOp::And),
             12 => Ok(BinOp::Or),
+            13 => Ok(BinOp::BitAnd),
+            14 => Ok(BinOp::BitOr),
+            15 => Ok(BinOp::BitXor),
+            16 => Ok(BinOp::Shl),
+            17 => Ok(BinOp::Shr),
             other => Err(MvmError(format!(
                 "corrupted .mync bundle: invalid binary op tag {}",
                 other
@@ -1039,6 +1352,11 @@ impl<'a> Reader<'a> {
                 args: self.read_vec(Self::read_expr)?,
             },
             17 => TypedExprKind::Await(Box::new(self.read_expr()?)),
+            18 => TypedExprKind::DictLit(self.read_vec(|r| {
+                let k = r.read_expr()?;
+                let v = r.read_expr()?;
+                Ok((k, v))
+            })?),
             other => {
                 return Err(MvmError(format!(
                     "corrupted .mync bundle: invalid expression tag {}",
@@ -1186,7 +1504,11 @@ def main() -> int:
         let bundle = decode_bundle(&bytes).unwrap();
 
         assert_eq!(bundle.header.version, MVM_FORMAT_VERSION);
-        assert_eq!(bundle.header.flags, FLAG_RELEASE_OPT);
+        assert_eq!(
+            bundle.header.flags,
+            FLAG_RELEASE_OPT | FLAG_COMPRESSED | FLAG_STRING_TABLE
+        );
+        assert!(bundle.header.sha256.is_some());
         assert_eq!(bundle.header.app_name, "roundtrip_app");
         assert_eq!(bundle.header.compiler_version, "0.2.0");
 
@@ -1229,13 +1551,106 @@ def main() -> int:
 
     #[test]
     fn test_mvm_rejects_trailing_bytes() {
-        let mut bytes = encode_bundle(&compile_src("def main() -> int:\n    return 1\n"), "a", "0.2.0", false).unwrap();
+        let opts = EncodeOptions {
+            release_opt: false,
+            compress: false,
+            strip_spans: false,
+            intern_strings: true,
+        };
+        let mut bytes = encode_bundle_with_options(
+            &compile_src("def main() -> int:\n    return 1\n"),
+            "a",
+            "0.3.0",
+            opts,
+        )
+        .unwrap();
         bytes.push(0xAA);
-        // Recompute checksum so we specifically hit the trailing-bytes check
-        let checksum = fnv1a_64(&bytes[HEADER_SIZE..]);
-        bytes[8..16].copy_from_slice(&checksum.to_le_bytes());
+        let digest: [u8; 32] = Sha256::digest(&bytes[HEADER_SIZE_V2..]).into();
+        bytes[8..40].copy_from_slice(&digest);
         let err = decode_bundle(&bytes).unwrap_err();
         assert!(err.0.contains("trailing byte"));
+    }
+
+    #[test]
+    fn test_mvm_v2_strip_spans_and_uncompressed() {
+        let program = compile_src("def add(a: int, b: int) -> int:\n    return a + b\n\ndef main() -> int:\n    return add(19, 23)\n");
+        let opts = EncodeOptions {
+            release_opt: true,
+            compress: false,
+            strip_spans: true,
+            intern_strings: true,
+        };
+        let bytes = encode_bundle_with_options(&program, "stripped", "0.3.0", opts).unwrap();
+        let bundle = decode_bundle(&bytes).unwrap();
+        assert_eq!(bundle.header.version, MVM_FORMAT_VERSION);
+        assert_ne!(bundle.header.flags & FLAG_STRIP_SPANS, 0);
+        assert_eq!(bundle.header.flags & FLAG_COMPRESSED, 0);
+        assert_eq!(run_bundle(&bundle, None).unwrap(), 42);
+    }
+
+    #[test]
+    fn test_mvm_v2_compression_and_interning_reduces_size() {
+        let mut src = String::new();
+        for i in 0..20 {
+            src.push_str(&format!(
+                "def helper_{i}(x: int) -> int:\n    let acc: int = x + {i}\n    return acc * 2\n\n"
+            ));
+        }
+        src.push_str("def main() -> int:\n    return helper_0(5) + helper_19(1)\n");
+        let program = compile_src(&src);
+
+        let raw = encode_bundle_with_options(
+            &program,
+            "size_test",
+            "0.3.0",
+            EncodeOptions {
+                release_opt: true,
+                compress: false,
+                strip_spans: false,
+                intern_strings: false,
+            },
+        )
+        .unwrap();
+        let v2_default = encode_bundle(&program, "size_test", "0.3.0", true).unwrap();
+        let v2_stripped = encode_bundle_with_options(
+            &program,
+            "size_test",
+            "0.3.0",
+            EncodeOptions {
+                release_opt: true,
+                compress: true,
+                strip_spans: true,
+                intern_strings: true,
+            },
+        )
+        .unwrap();
+
+        assert!(v2_default.len() < raw.len());
+        assert!(v2_stripped.len() <= v2_default.len());
+        assert_eq!(run_bundle(&decode_bundle(&v2_stripped).unwrap(), None).unwrap(), 50);
+    }
+
+    #[test]
+    fn test_mvm_v1_backward_compatibility() {
+        let program = compile_src("def main() -> int:\n    return 77\n");
+        let mut writer = Writer::new(false, false);
+        writer.write_str("legacy_app").unwrap();
+        writer.write_str("0.2.0").unwrap();
+        writer.write_program(&program).unwrap();
+
+        let checksum = fnv1a_64(&writer.buf);
+        let mut v1_bytes = Vec::with_capacity(HEADER_SIZE_V1 + writer.buf.len());
+        v1_bytes.extend_from_slice(&MVM_MAGIC);
+        v1_bytes.extend_from_slice(&MVM_FORMAT_VERSION_V1.to_le_bytes());
+        v1_bytes.extend_from_slice(&FLAG_RELEASE_OPT.to_le_bytes());
+        v1_bytes.extend_from_slice(&checksum.to_le_bytes());
+        v1_bytes.extend_from_slice(&writer.buf);
+
+        let bundle = decode_bundle(&v1_bytes).unwrap();
+        assert_eq!(bundle.header.version, 1);
+        assert!(bundle.header.sha256.is_none());
+        assert_eq!(bundle.header.app_name, "legacy_app");
+        assert_eq!(run_bundle(&bundle, None).unwrap(), 77);
     }
 
     #[test]
@@ -1249,5 +1664,38 @@ def main() -> int:
         });
         let err = encode_bundle(&prog, "ext_app", "0.2.0", true).unwrap_err();
         assert!(err.0.contains(".mylib"));
+    }
+
+    #[test]
+    fn test_mvm_bitwise_ops_roundtrip() {
+        let src = "\
+def main() -> int:
+    let x: int = (5 << 3) | 6
+    let y: int = (x ^ 15) & 63
+    let z: int = (y >> 1) + ((~0) & 3)
+    print(z)
+    return z
+";
+        // x = 46, y = 33, z = 16 + 3 = 19
+        let program = compile_src(src);
+        let bytes = encode_bundle(&program, "bit_app", "0.3.0", true).unwrap();
+        let bundle = decode_bundle(&bytes).unwrap();
+        assert_eq!(run_bundle(&bundle, None).unwrap(), 19);
+    }
+
+    #[test]
+    fn test_mvm_fstrings_and_dict_literals_roundtrip() {
+        let src = "\
+def main() -> int:
+    let d: Dict[str, int] = {\"x\": 12, \"y\": 30}
+    let label: str = f\"val={d.get(\\\"x\\\") + d.get(\\\"y\\\")}\"
+    if label == \"val=42\":
+        return d.len() + 40
+    return 0
+";
+        let program = compile_src(src);
+        let bytes = encode_bundle(&program, "fstr_dict_app", "0.3.0", true).unwrap();
+        let bundle = decode_bundle(&bytes).unwrap();
+        assert_eq!(run_bundle(&bundle, None).unwrap(), 42);
     }
 }

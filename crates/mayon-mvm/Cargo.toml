@@ -9,6 +9,8 @@ name = "mvm"
 path = "src/main.rs"
 
 [dependencies]
+flate2 = "1"
+sha2 = "0.10"
 mayon-lexer = { path = "../mayon-lexer" }
 mayon-parser = { path = "../mayon-parser" }
 mayon-typeck = { path = "../mayon-typeck" }

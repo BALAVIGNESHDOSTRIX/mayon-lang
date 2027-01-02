@@ -96,6 +96,13 @@ fn format_expr(e: &TypedExpr) -> String {
             let items: Vec<String> = elems.iter().map(format_expr).collect();
             format!("[{}]", items.join(", "))
         }
+        TypedExprKind::DictLit(entries) => {
+            let items: Vec<String> = entries
+                .iter()
+                .map(|(k, v)| format!("{}: {}", format_expr(k), format_expr(v)))
+                .collect();
+            format!("{{{}}}", items.join(", "))
+        }
         TypedExprKind::Index { target, index, .. } => {
             format!("{}[{}]", format_expr(target), format_expr(index))
         }
@@ -125,6 +132,7 @@ fn format_expr(e: &TypedExpr) -> String {
             let s = match op {
                 UnaryOp::Neg => "-",
                 UnaryOp::Not => "not ",
+                UnaryOp::BitNot => "~",
             };
             format!("{}{}", s, format_expr(expr))
         }
@@ -135,6 +143,11 @@ fn format_expr(e: &TypedExpr) -> String {
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
+                BinOp::BitAnd => "&",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
                 BinOp::Lt => "<",
@@ -669,6 +682,31 @@ fn emit_object_internal(
     fs::write(out_path, bytes).map_err(|e| e.to_string())
 }
 
+/// A compiled Cranelift JIT program ready for repeated execution without recompiling.
+pub struct CompiledJitProgram {
+    _module: JITModule,
+    main_fn: extern "C" fn() -> i64,
+}
+
+impl CompiledJitProgram {
+    /// Executes the compiled `main() -> int` entry point and cleans up runtime state.
+    pub fn run(&self) -> i64 {
+        // Serialize in-process JIT execution so __mayon_rt_cleanup() never frees
+        // strings owned by a concurrently executing JIT run (e.g., parallel tests).
+        static JIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _jit_guard = JIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ret = (self.main_fn)();
+        mayon_rt::__mayon_rt_cleanup();
+        ret
+    }
+}
+
+/// Compiles a [`TypedProgram`] with Cranelift JIT (`release = true` uses speed opt_level)
+/// without executing it, returning a reusable [`CompiledJitProgram`].
+pub fn jit_compile_with_opt(program: &TypedProgram, release: bool) -> Result<CompiledJitProgram, String> {
+    jit_compile_internal(program, release, false)
+}
+
 /// Compiles a [`TypedProgram`] with Cranelift JIT (optimized) and executes `main() -> int`.
 pub fn jit_run(program: &TypedProgram) -> Result<i64, String> {
     jit_run_with_opt(program, true)
@@ -692,6 +730,14 @@ pub fn jit_run_debug(
 }
 
 fn jit_run_internal(program: &TypedProgram, release: bool, debug_mode: bool) -> Result<i64, String> {
+    Ok(jit_compile_internal(program, release, debug_mode)?.run())
+}
+
+fn jit_compile_internal(
+    program: &TypedProgram,
+    release: bool,
+    debug_mode: bool,
+) -> Result<CompiledJitProgram, String> {
     if !program.externals.is_empty() {
         return Err(
             "programs with external .myni imports cannot run in JIT mode; compile AOT with `mayon build` and link against the .mylib archive"
@@ -1060,13 +1106,10 @@ fn jit_run_internal(program: &TypedProgram, release: bool, debug_mode: bool) -> 
 
     let code_ptr = module.get_finalized_function(*main_id);
     let main_fn: extern "C" fn() -> i64 = unsafe { std::mem::transmute(code_ptr) };
-    // Serialize in-process JIT execution so __mayon_rt_cleanup() never frees
-    // strings owned by a concurrently executing JIT run (e.g., parallel tests).
-    static JIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _jit_guard = JIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let ret = main_fn();
-    mayon_rt::__mayon_rt_cleanup();
-    Ok(ret)
+    Ok(CompiledJitProgram {
+        _module: module,
+        main_fn,
+    })
 }
 
 fn program_uses_threads(program: &TypedProgram) -> bool {
@@ -1117,6 +1160,9 @@ fn program_uses_threads(program: &TypedProgram) -> bool {
             TypedExprKind::ListLit(es)
             | TypedExprKind::StructInit { args: es, .. }
             | TypedExprKind::EnumInit { args: es, .. } => es.iter().any(expr_uses_threads),
+            TypedExprKind::DictLit(entries) => entries
+                .iter()
+                .any(|(k, v)| expr_uses_threads(k) || expr_uses_threads(v)),
             TypedExprKind::Try { expr } => expr_uses_threads(expr),
             TypedExprKind::Index { target, index, .. } => {
                 expr_uses_threads(target) || expr_uses_threads(index)
@@ -1186,6 +1232,7 @@ fn stmts_have_loop_or_funcaddr(stmts: &[TypedStmt]) -> bool {
         match &e.kind {
             TypedExprKind::FuncAddr(_)
             | TypedExprKind::ListLit(_)
+            | TypedExprKind::DictLit(_)
             | TypedExprKind::StructInit { .. }
             | TypedExprKind::EnumInit { .. }
             | TypedExprKind::Try { .. } => true,
@@ -1324,6 +1371,12 @@ fn collect_hoistable_lists(
             | TypedExprKind::EnumInit { args: es, .. } => {
                 for a in es {
                     scan_expr(a, used, tainted);
+                }
+            }
+            TypedExprKind::DictLit(entries) => {
+                for (k, v) in entries {
+                    scan_expr(k, used, tainted);
+                    scan_expr(v, used, tainted);
                 }
             }
             TypedExprKind::FieldAccess { target, .. }
@@ -1662,6 +1715,12 @@ fn analyze_innermost_loop_bounds(
             | TypedExprKind::EnumInit { args: es, .. } => {
                 for a in es {
                     scan_expr_accesses(a, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                }
+            }
+            TypedExprKind::DictLit(entries) => {
+                for (k, v) in entries {
+                    scan_expr_accesses(k, hoisted_lists, classify_affine, checks_per_list, bad_lists);
+                    scan_expr_accesses(v, hoisted_lists, classify_affine, checks_per_list, bad_lists);
                 }
             }
             TypedExprKind::MethodCall { target, args, .. } => {
@@ -2835,6 +2894,25 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                 self.temp_allocs.push((list_ptr, expr.ty.clone()));
                 Ok(Some(list_ptr))
             }
+            TypedExprKind::DictLit(entries) => {
+                let dict_ptr = self.call_runtime("dict_new", &[]).unwrap();
+                if let Ty::Dict(_, val_ty) = &expr.ty {
+                    if let Some(drop_addr) = self.drop_fn_addr_for(val_ty) {
+                        self.call_runtime("__mayon_dict_set_val_drop", &[dict_ptr, drop_addr]);
+                    }
+                }
+                for (k_expr, v_expr) in entries {
+                    let k = self.lower_expr(k_expr)?.unwrap();
+                    let raw_v = self.lower_expr(v_expr)?.unwrap();
+                    let packed_v = self.pack_to_i64(raw_v, &v_expr.ty);
+                    if is_heap_ty(&v_expr.ty) && !self.take_temp(raw_v) {
+                        self.retain_val(packed_v, &v_expr.ty);
+                    }
+                    self.call_runtime("__mayon_dict_set", &[dict_ptr, k, packed_v]);
+                }
+                self.temp_allocs.push((dict_ptr, expr.ty.clone()));
+                Ok(Some(dict_ptr))
+            }
             TypedExprKind::Index {
                 target,
                 index,
@@ -3082,6 +3160,7 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         _ => return Err("invalid neg type".to_string()),
                     },
                     UnaryOp::Not => self.builder.ins().bxor_imm(v, 1),
+                    UnaryOp::BitNot => self.builder.ins().bnot(v),
                 };
                 Ok(Some(res))
             }
@@ -3158,6 +3237,11 @@ impl<'a, 'b, M: Module> FnLowerer<'a, 'b, M> {
                         BinOp::Le => self.builder.ins().icmp(IntCC::SignedLessThanOrEqual, l, r),
                         BinOp::Gt => self.builder.ins().icmp(IntCC::SignedGreaterThan, l, r),
                         BinOp::Ge => self.builder.ins().icmp(IntCC::SignedGreaterThanOrEqual, l, r),
+                        BinOp::BitAnd => self.builder.ins().band(l, r),
+                        BinOp::BitOr => self.builder.ins().bor(l, r),
+                        BinOp::BitXor => self.builder.ins().bxor(l, r),
+                        BinOp::Shl => self.builder.ins().ishl(l, r),
+                        BinOp::Shr => self.builder.ins().sshr(l, r),
                         _ => return Err(format!("unsupported int op {:?}", op)),
                     },
                     Ty::F64 => match op {
@@ -4044,5 +4128,41 @@ def main() -> int:
     return sum
 ";
         assert_eq!(run_src(src), 60);
+    }
+
+    #[test]
+    fn test_jit_bitwise_ops_and_unified_print() {
+        let src = "\
+const MASK: int = (1 << 4) | 3
+
+def main() -> int:
+    let a: int = 12
+    let b: int = 10
+    let c: int = (a & b) + (a | b) + (a ^ b)
+    let d: int = (1 << 5) >> 2
+    let e: int = (~0) & 7
+    print(c)
+    print(1.5)
+    print(true)
+    print(\"ok\")
+    return MASK + c + d + e
+";
+        // MASK = 19, c = 8 + 14 + 6 = 28, d = 8, e = 7 => 62
+        assert_eq!(run_src(src), 62);
+    }
+
+    #[test]
+    fn test_jit_fstrings_and_dict_literals() {
+        let src = "\
+def main() -> int:
+    let scores: Dict[str, int] = {\"alice\": 10, \"bob\": 25}
+    let empty: Dict[str, int] = {}
+    let msg: str = f\"alice={scores.get(\\\"alice\\\")}, sum={10 + 25}, {{ok}}\"
+    print(msg)
+    if msg == \"alice=10, sum=35, {ok}\":
+        return scores.get(\"alice\") + scores.get(\"bob\") + empty.len()
+    return 0
+";
+        assert_eq!(run_src(src), 35);
     }
 }

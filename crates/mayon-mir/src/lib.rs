@@ -56,6 +56,7 @@ pub enum MirOperand {
 pub enum MirRvalue {
     Use(MirOperand),
     ListLit(Vec<MirOperand>),
+    DictLit(Vec<(MirOperand, MirOperand)>),
     StructInit(Vec<MirOperand>),
     Index {
         target: MirOperand,
@@ -267,6 +268,18 @@ impl<'a> MirBuilder<'a> {
                     .map(|e| self.lower_operand(e, Ownership::Own))
                     .collect();
                 MirRvalue::ListLit(ops)
+            }
+            TypedExprKind::DictLit(entries) => {
+                let ops = entries
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            self.lower_operand(k, Ownership::Own),
+                            self.lower_operand(v, Ownership::Own),
+                        )
+                    })
+                    .collect();
+                MirRvalue::DictLit(ops)
             }
             TypedExprKind::StructInit { args, .. } | TypedExprKind::EnumInit { args, .. } => {
                 let ops = args
@@ -840,6 +853,13 @@ fn check_rvalue(
         MirRvalue::ListLit(ops) | MirRvalue::StructInit(ops) => {
             for op in ops {
                 check_operand(op, locals, states, strict, warnings.as_deref_mut())?;
+            }
+            Ok(())
+        }
+        MirRvalue::DictLit(entries) => {
+            for (k, v) in entries {
+                check_operand(k, locals, states, strict, warnings.as_deref_mut())?;
+                check_operand(v, locals, states, strict, warnings.as_deref_mut())?;
             }
             Ok(())
         }

@@ -109,6 +109,9 @@ impl<'a> Lexer<'a> {
                         self.at_line_start = true;
                     }
                 }
+                b'f' | b'F' if self.peek_next() == Some(b'"') => {
+                    self.lex_fstring()?;
+                }
                 b'"' => self.lex_string()?,
                 b'0'..=b'9' => self.lex_number()?,
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(),
@@ -230,6 +233,23 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         let col = self.col_at(start);
         self.pos += 1; // opening '"'
+        let out = self.lex_string_inner(start, col)?;
+        let span = Span::new(start, self.pos, self.line, col);
+        self.tokens.push(Token::new(TokenKind::StrLit(out), span));
+        Ok(())
+    }
+
+    fn lex_fstring(&mut self) -> Result<(), LexError> {
+        let start = self.pos;
+        let col = self.col_at(start);
+        self.pos += 2; // 'f"'
+        let out = self.lex_string_inner(start, col)?;
+        let span = Span::new(start, self.pos, self.line, col);
+        self.tokens.push(Token::new(TokenKind::FStrLit(out), span));
+        Ok(())
+    }
+
+    fn lex_string_inner(&mut self, start: usize, col: usize) -> Result<String, LexError> {
         let mut out = String::new();
 
         while self.pos < self.bytes.len() {
@@ -237,9 +257,7 @@ impl<'a> Lexer<'a> {
             match b {
                 b'"' => {
                     self.pos += 1;
-                    let span = Span::new(start, self.pos, self.line, col);
-                    self.tokens.push(Token::new(TokenKind::StrLit(out), span));
-                    return Ok(());
+                    return Ok(out);
                 }
                 b'\\' => {
                     self.pos += 1;
@@ -396,6 +414,8 @@ impl<'a> Lexer<'a> {
             (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
             (b'<', Some(b'=')) => (TokenKind::LtEq, 2),
             (b'>', Some(b'=')) => (TokenKind::GtEq, 2),
+            (b'<', Some(b'<')) => (TokenKind::Shl, 2),
+            (b'>', Some(b'>')) => (TokenKind::Shr, 2),
             (b'+', Some(b'=')) => (TokenKind::PlusEq, 2),
             (b'-', Some(b'=')) => (TokenKind::MinusEq, 2),
             (b'+', _) => (TokenKind::Plus, 1),
@@ -403,6 +423,10 @@ impl<'a> Lexer<'a> {
             (b'*', _) => (TokenKind::Star, 1),
             (b'/', _) => (TokenKind::Slash, 1),
             (b'%', _) => (TokenKind::Percent, 1),
+            (b'&', _) => (TokenKind::Amp, 1),
+            (b'|', _) => (TokenKind::Pipe, 1),
+            (b'^', _) => (TokenKind::Caret, 1),
+            (b'~', _) => (TokenKind::Tilde, 1),
             (b'=', _) => (TokenKind::Eq, 1),
             (b'<', _) => (TokenKind::Lt, 1),
             (b'>', _) => (TokenKind::Gt, 1),
@@ -424,6 +448,14 @@ impl<'a> Lexer<'a> {
             (b']', _) => {
                 self.bracket_depth = self.bracket_depth.saturating_sub(1);
                 (TokenKind::RBracket, 1)
+            }
+            (b'{', _) => {
+                self.bracket_depth += 1;
+                (TokenKind::LBrace, 1)
+            }
+            (b'}', _) => {
+                self.bracket_depth = self.bracket_depth.saturating_sub(1);
+                (TokenKind::RBrace, 1)
             }
             (b'?', _) => (TokenKind::Question, 1),
             (b'@', _) => (TokenKind::At, 1),

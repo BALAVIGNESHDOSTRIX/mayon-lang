@@ -22,7 +22,7 @@ if [ "$SKIP_BUILD" -eq 0 ]; then
 fi
 
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
-VERSION="${VERSION:-0.2.0}"
+VERSION="${VERSION:-0.3.0}"
 ARCH="$(uname -m 2>/dev/null || echo arm64)"
 
 STAGE_ROOT="$REPO_ROOT/target/pkg_stage/root"

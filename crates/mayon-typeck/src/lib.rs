@@ -196,6 +196,7 @@ pub enum TypedExprKind {
     Str(String),
     Var(String),
     ListLit(Vec<TypedExpr>),
+    DictLit(Vec<(TypedExpr, TypedExpr)>),
     Index {
         target: Box<TypedExpr>,
         index: Box<TypedExpr>,
@@ -1084,6 +1085,7 @@ fn eval_const_expr(
                 (UnaryOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(-n)),
                 (UnaryOp::Neg, ConstVal::Float(f)) => Ok(ConstVal::Float(-f)),
                 (UnaryOp::Not, ConstVal::Bool(b)) => Ok(ConstVal::Bool(!b)),
+                (UnaryOp::BitNot, ConstVal::Int(n)) => Ok(ConstVal::Int(!n)),
                 _ => Err(TypeError {
                     message: "invalid unary operation in const expression".to_string(),
                     span: *span,
@@ -1118,6 +1120,15 @@ fn eval_const_expr(
                 (BinOp::Ge, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Bool(a >= b)),
                 (BinOp::And, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a && b)),
                 (BinOp::Or, ConstVal::Bool(a), ConstVal::Bool(b)) => Ok(ConstVal::Bool(a || b)),
+                (BinOp::BitAnd, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a & b)),
+                (BinOp::BitOr, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a | b)),
+                (BinOp::BitXor, ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(a ^ b)),
+                (BinOp::Shl, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Ok(ConstVal::Int(a.wrapping_shl(b as u32)))
+                }
+                (BinOp::Shr, ConstVal::Int(a), ConstVal::Int(b)) => {
+                    Ok(ConstVal::Int(a.wrapping_shr(b as u32)))
+                }
                 _ => Err(TypeError {
                     message: "unsupported operation in const expression".to_string(),
                     span: *span,
@@ -1544,7 +1555,8 @@ fn check_stmt(
                 if (matches!(ann, Ty::List(_))
                     && matches!(&val.kind, TypedExprKind::ListLit(elems) if elems.is_empty()))
                     || (matches!(ann, Ty::Dict(_, _))
-                        && matches!(&val.kind, TypedExprKind::Call { callee, args } if callee == "dict_new" && args.is_empty()))
+                        && (matches!(&val.kind, TypedExprKind::Call { callee, args } if callee == "dict_new" && args.is_empty())
+                            || matches!(&val.kind, TypedExprKind::DictLit(entries) if entries.is_empty())))
                 {
                     val.ty = ann.clone();
                 } else if ann != val.ty {
@@ -2211,6 +2223,54 @@ fn check_expr_with_expected(
                 span: *s,
             })
         }
+        HirExpr::DictLit(entries, s) => {
+            if entries.is_empty() {
+                let ty = match expected {
+                    Some(Ty::Dict(_, _)) => expected.unwrap().clone(),
+                    _ => Ty::Dict(Box::new(Ty::Str), Box::new(Ty::I64)),
+                };
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::DictLit(vec![]),
+                    ty,
+                    span: *s,
+                });
+            }
+            let (first_k_raw, first_v_raw) = &entries[0];
+            let first_k = check_expr(first_k_raw, scopes, ctx, mono)?;
+            let first_v = check_expr(first_v_raw, scopes, ctx, mono)?;
+            let k_ty = first_k.ty.clone();
+            let v_ty = first_v.ty.clone();
+            let mut tentries = Vec::with_capacity(entries.len());
+            tentries.push((first_k, first_v));
+            for (k_raw, v_raw) in &entries[1..] {
+                let tk = check_expr(k_raw, scopes, ctx, mono)?;
+                if tk.ty != k_ty {
+                    return Err(TypeError {
+                        message: format!(
+                            "Dict[{}, {}] key must be {}, found {}",
+                            k_ty, v_ty, k_ty, tk.ty
+                        ),
+                        span: tk.span,
+                    });
+                }
+                let tv = check_expr(v_raw, scopes, ctx, mono)?;
+                if tv.ty != v_ty {
+                    return Err(TypeError {
+                        message: format!(
+                            "Dict[{}, {}] value must be {}, found {}",
+                            k_ty, v_ty, v_ty, tv.ty
+                        ),
+                        span: tv.span,
+                    });
+                }
+                tentries.push((tk, tv));
+            }
+            Ok(TypedExpr {
+                kind: TypedExprKind::DictLit(tentries),
+                ty: Ty::Dict(Box::new(k_ty), Box::new(v_ty)),
+                span: *s,
+            })
+        }
         HirExpr::Index {
             target,
             index,
@@ -2670,6 +2730,16 @@ fn check_expr_with_expected(
                         });
                     }
                 }
+                UnaryOp::BitNot => {
+                    if inner.ty == Ty::I64 {
+                        Ty::I64
+                    } else {
+                        return Err(TypeError {
+                            message: format!("`~` requires int, found {}", inner.ty),
+                            span: *span,
+                        });
+                    }
+                }
             };
             Ok(TypedExpr {
                 kind: TypedExprKind::Unary {
@@ -2712,6 +2782,15 @@ fn check_expr_with_expected(
                         });
                     }
                     Ty::Bool
+                }
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr => {
+                    if tlhs.ty != Ty::I64 {
+                        return Err(TypeError {
+                            message: format!("bitwise operator requires int, found {}", tlhs.ty),
+                            span: *span,
+                        });
+                    }
+                    Ty::I64
                 }
             };
             Ok(TypedExpr {
@@ -2783,6 +2862,38 @@ fn check_expr_with_expected(
             }
         }
         HirExpr::Call { callee, args, span } => {
+            if callee == "print" {
+                if args.len() != 1 {
+                    return Err(TypeError {
+                        message: format!("print() expects 1 argument, got {}", args.len()),
+                        span: *span,
+                    });
+                }
+                let targ = check_expr_with_expected(&args[0], None, fn_ret, scopes, ctx, mono)?;
+                let helper = match targ.ty {
+                    Ty::I64 => "print_int",
+                    Ty::F64 => "print_float",
+                    Ty::Bool => "print_bool",
+                    Ty::Str => "print_str",
+                    _ => {
+                        return Err(TypeError {
+                            message: format!(
+                                "print() expects int, float, bool, or str, found {}",
+                                targ.ty
+                            ),
+                            span: *span,
+                        });
+                    }
+                };
+                return Ok(TypedExpr {
+                    kind: TypedExprKind::Call {
+                        callee: helper.to_string(),
+                        args: vec![targ],
+                    },
+                    ty: Ty::Void,
+                    span: *span,
+                });
+            }
             if matches!(callee.as_str(), "int" | "float" | "str" | "bool") {
                 if args.len() != 1 {
                     return Err(TypeError {

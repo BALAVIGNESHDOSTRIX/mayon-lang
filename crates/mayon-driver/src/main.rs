@@ -382,6 +382,139 @@ fn compile_frontend_result(
     Ok((typed, warnings, vreport, hir.imports))
 }
 
+fn resolve_local_module(base_dir: &Path, mod_name: &str) -> Option<PathBuf> {
+    let direct = base_dir.join(format!("{}.myn", mod_name));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let in_src = base_dir.join("src").join(format!("{}.myn", mod_name));
+    if in_src.is_file() {
+        return Some(in_src);
+    }
+    None
+}
+
+fn merge_local_modules(entry_path: &str, root: &mut mayon_hir::HirProgram) {
+    use std::collections::{HashSet, VecDeque};
+
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let entry_buf = PathBuf::from(entry_path);
+    visited.insert(fs::canonicalize(&entry_buf).unwrap_or_else(|_| entry_buf.clone()));
+
+    let entry_dir = entry_buf
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut queue: VecDeque<(PathBuf, String)> = root
+        .imports
+        .drain(..)
+        .map(|m| (entry_dir.clone(), m))
+        .collect();
+    let mut final_imports: Vec<String> = Vec::new();
+    let mut seen_final: HashSet<String> = HashSet::new();
+
+    while let Some((base_dir, mod_name)) = queue.pop_front() {
+        if is_stdlib_module(&mod_name) {
+            if seen_final.insert(mod_name.clone()) {
+                final_imports.push(mod_name);
+            }
+            continue;
+        }
+        if let Some(mod_path) = resolve_local_module(&base_dir, &mod_name) {
+            let canon = fs::canonicalize(&mod_path).unwrap_or_else(|_| mod_path.clone());
+            if !visited.insert(canon) {
+                continue;
+            }
+            let mod_src = read_file(mod_path.to_str().unwrap_or(""));
+            let mod_str_path = mod_path.to_string_lossy().to_string();
+            let tokens = mayon_lexer::tokenize(&mod_src)
+                .unwrap_or_else(|e| report_error(&mod_str_path, &mod_src, &e.to_string(), e.span));
+            let ast = mayon_parser::parse(&tokens)
+                .unwrap_or_else(|e| report_error(&mod_str_path, &mod_src, &e.to_string(), e.span));
+            let mod_hir = mayon_hir::lower(&ast);
+
+            root.consts.extend(mod_hir.consts);
+            root.structs.extend(mod_hir.structs);
+            root.enums.extend(mod_hir.enums);
+            root.extern_fns.extend(mod_hir.extern_fns);
+            for f in mod_hir.functions {
+                if f.name != "main" {
+                    root.functions.push(f);
+                }
+            }
+
+            let mod_dir = mod_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .to_path_buf();
+            for sub_imp in mod_hir.imports {
+                queue.push_back((mod_dir.clone(), sub_imp));
+            }
+        } else if seen_final.insert(mod_name.clone()) {
+            final_imports.push(mod_name);
+        }
+    }
+
+    root.imports = final_imports;
+}
+
+fn resolve_project_entry(input: &str) -> (String, Option<String>) {
+    let p = Path::new(input);
+    let (project_dir, toml_path) = if p.is_dir() && p.join("mayon.toml").is_file() {
+        (p.to_path_buf(), p.join("mayon.toml"))
+    } else if p.file_name().and_then(|s| s.to_str()) == Some("mayon.toml") && p.is_file() {
+        let dir = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        (dir, p.to_path_buf())
+    } else {
+        return (input.to_string(), None);
+    };
+
+    let toml_text = fs::read_to_string(&toml_path).unwrap_or_default();
+    let mut pkg_name: Option<String> = None;
+    let mut explicit_entry: Option<String> = None;
+    for line in toml_text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once('=') {
+            let key = k.trim();
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            if key == "name" && !val.is_empty() {
+                pkg_name = Some(val.to_string());
+            } else if key == "entry" && !val.is_empty() {
+                explicit_entry = Some(val.to_string());
+            }
+        }
+    }
+
+    let entry_path = if let Some(rel) = explicit_entry {
+        project_dir.join(rel)
+    } else if project_dir.join("main.myn").is_file() {
+        project_dir.join("main.myn")
+    } else {
+        project_dir.join("src").join("main.myn")
+    };
+
+    if !entry_path.is_file() {
+        eprintln!(
+            "error: could not find entry file '{}' for project '{}'",
+            entry_path.display(),
+            toml_path.display()
+        );
+        process::exit(1);
+    }
+
+    (entry_path.to_string_lossy().to_string(), pkg_name)
+}
+
 fn compile_frontend(
     path: &str,
     mode: BorrowMode,
@@ -396,7 +529,8 @@ fn compile_frontend(
         .unwrap_or_else(|e| report_error(path, &src, &e.to_string(), e.span));
     let ast = mayon_parser::parse(&tokens)
         .unwrap_or_else(|e| report_error(path, &src, &e.to_string(), e.span));
-    let hir = mayon_hir::lower(&ast);
+    let mut hir = mayon_hir::lower(&ast);
+    merge_local_modules(path, &mut hir);
     let externals = load_imports(path, &hir.imports);
     let mut typed = mayon_typeck::check_with_imports(&hir, &externals)
         .unwrap_or_else(|e| report_error(path, &src, &e.to_string(), e.span));
@@ -434,6 +568,9 @@ fn inspect_mync_file(path: &str) {
         process::exit(1);
     });
     let release_flag = (bundle.header.flags & mayon_mvm::FLAG_RELEASE_OPT) != 0;
+    let compressed_flag = (bundle.header.flags & mayon_mvm::FLAG_COMPRESSED) != 0;
+    let strip_spans_flag = (bundle.header.flags & mayon_mvm::FLAG_STRIP_SPANS) != 0;
+    let string_table_flag = (bundle.header.flags & mayon_mvm::FLAG_STRING_TABLE) != 0;
     let exports: Vec<&str> = bundle
         .program
         .functions
@@ -445,8 +582,15 @@ fn inspect_mync_file(path: &str) {
     println!("App Name:         {}", bundle.header.app_name);
     println!("Format Version:   {}", bundle.header.version);
     println!("Compiler Version: {}", bundle.header.compiler_version);
-    println!("Checksum:         0x{:016x}", bundle.header.checksum);
+    if let Some(sha) = &bundle.header.sha256 {
+        println!("SHA-256:          {}", mayon_mvm::sha256_hex(sha));
+    } else {
+        println!("Checksum:         0x{:016x}", bundle.header.checksum);
+    }
     println!("Default JIT Opt:  {}", if release_flag { "release" } else { "fast" });
+    println!("Compression:      {}", if compressed_flag { "zlib" } else { "none" });
+    println!("String Table:     {}", if string_table_flag { "interned" } else { "inline" });
+    println!("Spans:            {}", if strip_spans_flag { "stripped" } else { "full" });
     println!("Structs:          {}", bundle.program.structs.len());
     println!("Enums:            {}", bundle.program.enums.len());
     println!("Functions:        {}", bundle.program.functions.len());
@@ -470,12 +614,13 @@ fn run_file(path: &str, release: bool, verbose: bool) {
         run_mync_file(path, if release { Some(true) } else { None }, verbose);
         return;
     }
-    let (typed, warnings, _, _) = compile_frontend(path, BorrowMode::Ergonomic);
+    let (resolved_path, _) = resolve_project_entry(path);
+    let (typed, warnings, _, _) = compile_frontend(&resolved_path, BorrowMode::Ergonomic);
     for w in &warnings {
         eprintln!("{}", w);
     }
     let ret = mayon_codegen_cranelift::jit_run_with_opt(&typed, release).unwrap_or_else(|e| {
-        eprintln!("codegen/runtime error in '{}': {}", path, e);
+        eprintln!("codegen/runtime error in '{}': {}", resolved_path, e);
         process::exit(1);
     });
     if verbose {
@@ -668,10 +813,14 @@ fn main() {
         }
         "build" => {
             let mut portable = false;
+            let mut strip_spans = false;
+            let mut no_compress = false;
             let mut positional: Vec<&str> = Vec::new();
             for a in &args[2..] {
                 match a.as_str() {
                     "--portable" | "--mvm" => portable = true,
+                    "--strip-spans" => strip_spans = true,
+                    "--no-compress" => no_compress = true,
                     s if s.starts_with('-') => {
                         eprintln!("error: unknown build option '{}'", s);
                         process::exit(1);
@@ -679,18 +828,27 @@ fn main() {
                     s => positional.push(s),
                 }
             }
-            let path = *positional.first().unwrap_or_else(|| {
+            let raw_path = *positional.first().unwrap_or_else(|| {
                 eprintln!("error: missing <file.myn> argument");
                 process::exit(1);
             });
+            let (resolved_path, pkg_name) = resolve_project_entry(raw_path);
+            let path = resolved_path.as_str();
             let (typed, warnings, _, imports) = compile_frontend(path, BorrowMode::Ergonomic);
             for w in &warnings {
                 eprintln!("{}", w);
             }
-            let stem = Path::new(path)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("out");
+            let stem = pkg_name.unwrap_or_else(|| {
+                Path::new(path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("out")
+                    .to_string()
+            });
+            let stem = stem.as_str();
+
+            #[cfg(not(feature = "mvm"))]
+            let _ = (strip_spans, no_compress);
 
             if portable {
                 #[cfg(feature = "mvm")]
@@ -699,12 +857,18 @@ fn main() {
                         .get(1)
                         .map(|s| (*s).to_string())
                         .unwrap_or_else(|| format!("target/{}.mync", stem));
-                    let size = mayon_mvm::write_bundle_file(
+                    let opts = mayon_mvm::EncodeOptions {
+                        release_opt: true,
+                        compress: !no_compress,
+                        strip_spans,
+                        intern_strings: true,
+                    };
+                    let size = mayon_mvm::write_bundle_file_with_options(
                         Path::new(&out_file),
                         &typed,
                         stem,
                         env!("CARGO_PKG_VERSION"),
-                        true,
+                        opts,
                     )
                     .unwrap_or_else(|e| {
                         eprintln!("error building '{}': {}", out_file, e);
@@ -1222,5 +1386,47 @@ mod tests {
         let ret = mayon_mvm::run_file(&temp_mync, None).unwrap();
         let _ = fs::remove_file(&temp_mync);
         assert_eq!(ret, 50);
+    }
+
+    #[cfg(feature = "mvm")]
+    #[test]
+    fn test_multifile_project_portable_mync_bundle() {
+        let proj = env::temp_dir().join(format!("mayon_multifile_proj_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&proj);
+        fs::create_dir_all(&proj).unwrap();
+
+        fs::write(
+            proj.join("mayon.toml"),
+            "[package]\nname = \"multi_proj\"\nversion = \"0.3.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("math_helpers.myn"),
+            "def square(x: int) -> int:\n    return x * x\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("stats.myn"),
+            "import math_helpers\n\ndef sum_squares(n: int) -> int:\n    let mut acc: int = 0\n    for i in 1..(n + 1):\n        acc += square(i)\n    return acc\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("main.myn"),
+            "import stats\n\ndef main() -> int:\n    return sum_squares(5)\n",
+        )
+        .unwrap();
+
+        let (entry, pkg_name) = resolve_project_entry(proj.to_str().unwrap());
+        assert_eq!(pkg_name.as_deref(), Some("multi_proj"));
+
+        let (typed, _warnings, _vreport, _imports) =
+            compile_frontend(&entry, BorrowMode::Ergonomic);
+        let out_mync = proj.join("multi_proj.mync");
+        mayon_mvm::write_bundle_file(&out_mync, &typed, "multi_proj", "0.3.0", true).unwrap();
+
+        let ret = mayon_mvm::run_file(&out_mync, None).unwrap();
+        let _ = fs::remove_dir_all(&proj);
+        // 1 + 4 + 9 + 16 + 25 = 55
+        assert_eq!(ret, 55);
     }
 }

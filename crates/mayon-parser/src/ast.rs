@@ -199,6 +199,7 @@ pub enum Stmt {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,11 @@ pub enum BinOp {
     Mul,
     Div,
     Mod,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
     Eq,
     Ne,
     Lt,
@@ -227,6 +233,7 @@ pub enum Expr {
     NoneLit(Span),
     Var(String, Span),
     ListLit(Vec<Expr>, Span),
+    DictLit(Vec<(Expr, Expr)>, Span),
     Index {
         target: Box<Expr>,
         index: Box<Expr>,
@@ -278,7 +285,8 @@ impl Expr {
             | Expr::Str(_, s)
             | Expr::NoneLit(s)
             | Expr::Var(_, s)
-            | Expr::ListLit(_, s) => *s,
+            | Expr::ListLit(_, s)
+            | Expr::DictLit(_, s) => *s,
             Expr::Index { span, .. }
             | Expr::MethodCall { span, .. }
             | Expr::FieldAccess { span, .. }

@@ -1,7 +1,7 @@
-# Mayon (`v0.2.0`)
+# Mayon (`v0.3.0`)
 
 **Invented & Developed by:** **BALAVIGNESH M**  
-**Status:** Initial Production Release (`v0.2.0`)
+**Status:** Production Release (`v0.3.0`) — General-Purpose & MVM v2 Multi-Project Edition
 
 **Mayon** (`.myn`) is a statically typed, compiled systems programming language with **Python syntax**, **near-Rust native execution speed and zero-GC memory safety**, **fast Cranelift compilation**, **built-in multithreading & multiprocessing**, **compile-time & runtime contracts** (`requires`/`ensures`), **Java-style opaque cross-team packages** (`.myni` + `.mylib`), **Python-like standard library modules** (`io`, `os`, `time`, `tempfile`, `net`, `json`, `pdb`), an interactive **source-level debugger (`mayon debug`)**, a **built-in LSP (`mayon lsp`)**, and a **Python-to-Mayon transpiler** (`mayon migrate`).
 
@@ -14,7 +14,7 @@ Supports **Windows, macOS, and Linux** as a standalone native toolchain — **no
 <details open>
 <summary><strong>Windows (Installer or PowerShell)</strong></summary>
 
-1. **Windows `.msi` Installer (Recommended):** Download and run `mayon-0.2.0-x64.msi` from Releases — installs `mayon.exe` + `mayon_rt.lib` to `C:\Program Files\Mayon\bin` and adds `mayon` to your `PATH` automatically.
+1. **Windows `.msi` Installer (Recommended):** Download and run `mayon-0.3.0-x64.msi` from Releases — installs `mayon.exe` + `mayon_rt.lib` to `C:\Program Files\Mayon\bin` and adds `mayon` to your `PATH` automatically.
 2. **PowerShell One-Liner:**
    ```powershell
    irm https://raw.githubusercontent.com/BALAVIGNESHDOSTRIX/mayon-lang/main/install.ps1 | iex
@@ -55,10 +55,13 @@ mayon main.myn
 # Compile to a standalone native executable (AOT, no Rust required)
 mayon build main.myn
 
-# Build once, run anywhere via Mayon Virtual Machine (MVM)
+# Build once, run anywhere via Mayon Virtual Machine (MVM v2)
 mayon build --portable main.myn target/main.mync
+mayon build --portable --strip-spans my_project/ target/app.mync
 mvm inspect target/main.mync
-mvm target/main.mync
+mvm bench --iterations 5 target/main.mync
+mvm host --isolate --parallel svc_a.mync svc_b.mync svc_c.mync
+mvm cache list
 
 # Launch the interactive source-level debugger (mdb)
 mayon debug main.myn
@@ -77,6 +80,22 @@ mayon migrate app.py app.myn
 ```
 
 ---
+
+## What's New in `v0.3.0`
+
+- **General-Purpose Language Ergonomics:**
+  - **F-Strings:** `f"hello {name}, sum={a + b}"` with arbitrary expressions and `{{`/`}}` escapes.
+  - **Dict Literals:** `{"alice": 10, "bob": 25}` and `{}` (with `Dict[K, V]` type inference).
+  - **Bitwise Operators:** Full systems-level `&`, `|`, `^`, `<<`, `>>`, `~` with Python/Rust precedence and `const` folding.
+  - **Unified `print(...)`:** Polymorphic `print(x)` supporting `int`, `float`, `bool`, and `str`.
+- **Mayon Virtual Machine (`MVM v2`) for Multiple Heavy Projects:**
+  - **`.mync` Format v2:** SHA-256 integrity verification, `zlib` compression (`-76.9%` to `-79.9%` size reduction), deduplicated string table interning, `--strip-spans` (`-93.4%` to `-95.3%` size reduction), and full `v1` backward compatibility.
+  - **`MvmEngine` JIT Cache & Benchmarking:** Content-addressed `~/.mayon/mvm-cache/` (`MAYON_MVM_CACHE_DIR`), `mvm bench --iterations N`, and `mvm cache <path|list|clear>`.
+  - **`MvmHost` Multi-Project Supervisor:** `mvm host [--isolate] [--parallel] [--timeout-ms N] [--env K=V] <a.mync> [b.mync ...]` with per-app panic isolation and concurrent process isolation.
+  - **Multi-File & `mayon.toml` Bundling:** Recursive local `.myn` module merging (`mayon build --portable <project_dir>`) while preserving `.myni`/`.mylib` opaque packages.
+- **Tier 1–3 Standard Library & Dual-Scope Open-Core License:**
+  - Added `math`, `re`, `datetime`, `logging`, `pathlib`, `sys`, `hashlib`, `secrets`, `base64`, `urllib`, `csv`, `zlib`, `uuid`, `subprocess`, bundled `sqlite3`, and `unittest`.
+  - Core compiler, runtime, stdlib, LSP, and REPL licensed under **Apache-2.0**; `mayon-migrate` and `mayon-mvm` under proprietary source-available terms.
 
 ## What's New in `v0.2.0`
 
@@ -104,6 +123,19 @@ All checksums match identically across CPython, Mayon JIT, Mayon AOT, and Rust (
 | `matmul(160x160)` | `1433664.25` | 24.8 ms | **38.8 ms** | **1.57×** | 1,334.4 ms | **~34× faster** |
 
 > **Heavy-Lift Suite (`v0.2.0` H1–H4 vs. Rust `-O3`):** See [benchmarks/heavy/README.md](benchmarks/heavy/README.md) for 14 production-scale workloads (512×512 GEMM, 5M Sort, 100k-node Dijkstra, 8-thread MPMC channels, 10M zero-GC heap churn) and 5 memory-safety parity checks.
+
+### MVM v2 Benchmarks (`v0.3.0`)
+
+Measured on Windows `x86_64` (`--release`):
+
+| Workload | Bundle Size (v2 / Stripped) | Decode + Verify | Cold JIT | Warm Runs (5×) / Host Wall Time |
+| :--- | :--- | ---: | ---: | :--- |
+| `h1_1_gemm` (512×512) | 1,904 B (-76.9%) / 545 B (-93.4%) | 1.12 ms | 6 ms | min 219.19 ms / avg 244.50 ms (83.3% hit rate) |
+| `h3_1_vm` (10M ops) | 2,508 B (-79.9%) / 590 B (-95.3%) | 0.78 ms | 5 ms | min 246.14 ms / avg 252.28 ms (83.3% hit rate) |
+| `heavy_matrix_app` (`mayon.toml` + 3 `.myn`) | 1,222 B (4 merged fns) | 0.77 ms | 4 ms | min 20.53 ms / avg 20.92 ms |
+| `xorshift_bench` (10M bitwise ops) | 500 B | — | 13 ms | min 51.09 ms / avg 52.37 ms |
+| `dict_fstr_bench` (50k Dict literals + f-strings) | 546 B | 0.99 ms | 16 ms | min 43.56 ms / avg 45.20 ms |
+| 3-Project Host (`h1_1_gemm` + `h3_1_vm` + `h1_4_nbody`) | 3 `.mync` v2 bundles | — | — | **945 ms** in-process → **668 ms** `--isolate --parallel` (**1.41×**) |
 
 ---
 
@@ -160,9 +192,9 @@ cargo build --release -p mayon-driver -p mayon-mvm -p mayon-rt --features mayon-
 
 ---
 
-## Upcoming (`v0.3.0+`)
+## Upcoming (`v0.4.0+`)
 
-- `interface` definitions & `impl Interface for Struct` blocks, compiler-checked `@decorators`, and comment-preserving `mayon fmt`.
+- `interface` definitions & `impl Interface for Struct` blocks, closures/lambdas, tuples `(A, B)` with destructuring, compiler-checked `@decorators`, and comment-preserving `mayon fmt`.
 - Alias-aware bounds-check elimination under `Ergonomic` mode and persistent on-disk `ProofCache`.
 - LLVM `--release` backend (LTO, PGO, auto-SIMD for `matmul`), TLS/HTTPS, and DWARF/PDB native debug info.
 - **Coming Soon — Ecosystem & Platform:** Official **Mayon Package Registry** (`registry.mayon-lang.infidos.com`, Git-indexed free public OSS + Pro/Team hosted private & prebuilt `.mylib` packages), Cross-OS `.mylib` Build Farm, **`mayon deploy`** managed hosting, and hosted `mayon-migrate` SaaS / `mayon-mvm` Enterprise (see [REGISTRY_TOS.md](REGISTRY_TOS.md)).

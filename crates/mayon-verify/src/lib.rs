@@ -134,6 +134,14 @@ fn hash_expr<H: Hasher>(expr: &TypedExpr, h: &mut H) {
                 hash_expr(e, h);
             }
         }
+        TypedExprKind::DictLit(entries) => {
+            18u8.hash(h);
+            entries.len().hash(h);
+            for (k, v) in entries {
+                hash_expr(k, h);
+                hash_expr(v, h);
+            }
+        }
         TypedExprKind::Index { target, index, .. } => {
             6u8.hash(h);
             hash_expr(target, h);
@@ -489,6 +497,9 @@ fn stmt_safe_for_bounds(stmt: &TypedStmt, idx_var: &str, list_var: &str) -> bool
 fn expr_safe_for_bounds(expr: &TypedExpr, list_var: &str) -> bool {
     match &expr.kind {
         TypedExprKind::ListLit(elems) => elems.iter().all(|e| expr_safe_for_bounds(e, list_var)),
+        TypedExprKind::DictLit(entries) => entries
+            .iter()
+            .all(|(k, v)| expr_safe_for_bounds(k, list_var) && expr_safe_for_bounds(v, list_var)),
         TypedExprKind::Index { target, index, .. } => {
             expr_safe_for_bounds(target, list_var) && expr_safe_for_bounds(index, list_var)
         }
@@ -751,6 +762,13 @@ fn verify_expr(
             }
             Ok(())
         }
+        TypedExprKind::DictLit(entries) => {
+            for (k, v) in entries {
+                verify_expr(k, fns, bounded_loop, report)?;
+                verify_expr(v, fns, bounded_loop, report)?;
+            }
+            Ok(())
+        }
         TypedExprKind::Index {
             target,
             index,
@@ -842,6 +860,10 @@ fn eval_const_int(e: &TypedExpr) -> Option<i64> {
             op: UnaryOp::Neg,
             expr,
         } => eval_const_int(expr).and_then(|v| v.checked_neg()),
+        TypedExprKind::Unary {
+            op: UnaryOp::BitNot,
+            expr,
+        } => eval_const_int(expr).map(|v| !v),
         TypedExprKind::Binary { op, lhs, rhs } => {
             let l = eval_const_int(lhs)?;
             let r = eval_const_int(rhs)?;
@@ -851,6 +873,11 @@ fn eval_const_int(e: &TypedExpr) -> Option<i64> {
                 BinOp::Mul => l.checked_mul(r),
                 BinOp::Div if r != 0 => l.checked_div(r),
                 BinOp::Mod if r != 0 => l.checked_rem(r),
+                BinOp::BitAnd => Some(l & r),
+                BinOp::BitOr => Some(l | r),
+                BinOp::BitXor => Some(l ^ r),
+                BinOp::Shl => Some(l.wrapping_shl(r as u32)),
+                BinOp::Shr => Some(l.wrapping_shr(r as u32)),
                 _ => None,
             }
         }

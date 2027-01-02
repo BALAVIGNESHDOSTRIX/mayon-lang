@@ -934,11 +934,16 @@ impl<'a> Parser<'a> {
                 TokenKind::LtEq => (BinOp::Le, 7, 8),
                 TokenKind::Gt => (BinOp::Gt, 7, 8),
                 TokenKind::GtEq => (BinOp::Ge, 7, 8),
-                TokenKind::Plus => (BinOp::Add, 9, 10),
-                TokenKind::Minus => (BinOp::Sub, 9, 10),
-                TokenKind::Star => (BinOp::Mul, 11, 12),
-                TokenKind::Slash => (BinOp::Div, 11, 12),
-                TokenKind::Percent => (BinOp::Mod, 11, 12),
+                TokenKind::Pipe => (BinOp::BitOr, 9, 10),
+                TokenKind::Caret => (BinOp::BitXor, 11, 12),
+                TokenKind::Amp => (BinOp::BitAnd, 13, 14),
+                TokenKind::Shl => (BinOp::Shl, 15, 16),
+                TokenKind::Shr => (BinOp::Shr, 15, 16),
+                TokenKind::Plus => (BinOp::Add, 17, 18),
+                TokenKind::Minus => (BinOp::Sub, 17, 18),
+                TokenKind::Star => (BinOp::Mul, 19, 20),
+                TokenKind::Slash => (BinOp::Div, 19, 20),
+                TokenKind::Percent => (BinOp::Mod, 19, 20),
                 _ => break,
             };
 
@@ -1040,9 +1045,35 @@ impl<'a> Parser<'a> {
                 self.advance();
                 Ok(Expr::Str(s, tok.span))
             }
+            TokenKind::FStrLit(template) => {
+                self.advance();
+                parse_fstring_expr(&template, tok.span)
+            }
             TokenKind::None => {
                 self.advance();
                 Ok(Expr::NoneLit(tok.span))
+            }
+            TokenKind::LBrace => {
+                self.advance();
+                let mut entries = Vec::new();
+                if !matches!(self.peek_kind(), TokenKind::RBrace) {
+                    loop {
+                        let k = self.parse_expr(0)?;
+                        self.expect(&TokenKind::Colon, "expected `:` in dict literal")?;
+                        let v = self.parse_expr(0)?;
+                        entries.push((k, v));
+                        if matches!(self.peek_kind(), TokenKind::Comma) {
+                            self.advance();
+                            if matches!(self.peek_kind(), TokenKind::RBrace) {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(&TokenKind::RBrace, "expected `}` in dict literal")?;
+                Ok(Expr::DictLit(entries, tok.span))
             }
             TokenKind::LBracket => {
                 self.advance();
@@ -1099,16 +1130,25 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Minus => {
                 self.advance();
-                let expr = self.parse_expr(13)?;
+                let expr = self.parse_expr(21)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Neg,
                     expr: Box::new(expr),
                     span: tok.span,
                 })
             }
+            TokenKind::Tilde => {
+                self.advance();
+                let expr = self.parse_expr(21)?;
+                Ok(Expr::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(expr),
+                    span: tok.span,
+                })
+            }
             TokenKind::Not => {
                 self.advance();
-                let expr = self.parse_expr(13)?;
+                let expr = self.parse_expr(21)?;
                 Ok(Expr::Unary {
                     op: UnaryOp::Not,
                     expr: Box::new(expr),
@@ -1117,7 +1157,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Await => {
                 self.advance();
-                let expr = self.parse_expr(13)?;
+                let expr = self.parse_expr(21)?;
                 Ok(Expr::Await {
                     expr: Box::new(expr),
                     span: tok.span,
@@ -1504,6 +1544,18 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
             }
             out.push(']');
         }
+        Expr::DictLit(entries, _) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                fmt_expr(k, out);
+                out.push_str(": ");
+                fmt_expr(v, out);
+            }
+            out.push('}');
+        }
         Expr::Index { target, index, .. } => {
             fmt_expr(target, out);
             out.push('[');
@@ -1534,6 +1586,7 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
             match op {
                 UnaryOp::Neg => out.push('-'),
                 UnaryOp::Not => out.push_str("not "),
+                UnaryOp::BitNot => out.push('~'),
             }
             fmt_expr(expr, out);
         }
@@ -1545,6 +1598,11 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
                 BinOp::Mul => "*",
                 BinOp::Div => "/",
                 BinOp::Mod => "%",
+                BinOp::BitAnd => "&",
+                BinOp::BitOr => "|",
+                BinOp::BitXor => "^",
+                BinOp::Shl => "<<",
+                BinOp::Shr => ">>",
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
                 BinOp::Lt => "<",
@@ -1576,6 +1634,119 @@ fn fmt_expr(expr: &Expr, out: &mut String) {
             fmt_expr(expr, out);
         }
     }
+}
+
+fn parse_fstring_expr(template: &str, span: Span) -> Result<Expr, ParseError> {
+    let mut parts: Vec<Expr> = Vec::new();
+    let mut lit = String::new();
+    let mut chars = template.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                if chars.peek() == Some(&'{') {
+                    chars.next();
+                    lit.push('{');
+                    continue;
+                }
+                if !lit.is_empty() {
+                    parts.push(Expr::Str(std::mem::take(&mut lit), span));
+                }
+                let mut expr_src = String::new();
+                let mut depth = 1usize;
+                let mut in_str = false;
+                let mut esc = false;
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if in_str {
+                        expr_src.push(c);
+                        if esc {
+                            esc = false;
+                        } else if c == '\\' {
+                            esc = true;
+                        } else if c == '"' {
+                            in_str = false;
+                        }
+                        continue;
+                    }
+                    match c {
+                        '"' => {
+                            in_str = true;
+                            expr_src.push(c);
+                        }
+                        '{' => {
+                            depth += 1;
+                            expr_src.push(c);
+                        }
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                closed = true;
+                                break;
+                            }
+                            expr_src.push(c);
+                        }
+                        _ => expr_src.push(c),
+                    }
+                }
+                if !closed {
+                    return Err(ParseError {
+                        message: "unterminated '{' in f-string".to_string(),
+                        span,
+                    });
+                }
+                let trimmed = expr_src.trim();
+                if trimmed.is_empty() {
+                    return Err(ParseError {
+                        message: "empty '{}' expression in f-string".to_string(),
+                        span,
+                    });
+                }
+                let sub_tokens = mayon_lexer::tokenize(trimmed).map_err(|e| ParseError {
+                    message: format!("invalid f-string expression: {}", e.message),
+                    span,
+                })?;
+                let mut sub_parser = Parser::new(&sub_tokens);
+                let inner = sub_parser.parse_expr(0)?;
+                parts.push(Expr::Call {
+                    callee: "str".to_string(),
+                    args: vec![inner],
+                    span,
+                });
+            }
+            '}' => {
+                if chars.peek() == Some(&'}') {
+                    chars.next();
+                    lit.push('}');
+                } else {
+                    return Err(ParseError {
+                        message: "single '}' is not allowed in f-string (use '}}')".to_string(),
+                        span,
+                    });
+                }
+            }
+            other => lit.push(other),
+        }
+    }
+
+    if !lit.is_empty() {
+        parts.push(Expr::Str(lit, span));
+    }
+    if parts.is_empty() {
+        return Ok(Expr::Str(String::new(), span));
+    }
+
+    let mut iter = parts.into_iter();
+    let mut acc = iter.next().unwrap();
+    for part in iter {
+        acc = Expr::Binary {
+            op: BinOp::Add,
+            lhs: Box::new(acc),
+            rhs: Box::new(part),
+            span,
+        };
+    }
+    Ok(acc)
 }
 
 fn fmt_pattern(pat: &Pattern, out: &mut String) {
